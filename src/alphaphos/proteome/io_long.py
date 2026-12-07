@@ -13,7 +13,7 @@ Precursor-level ``pd.DataFrame`` with columns (dotted convention):
 - ``PG.Genes``            -- gene symbols
 - ``PG.Qvalue``           -- protein-group Q-value
 - ``EG.PrecursorId``      -- precursor identifier
-- ``EG.Qvalue``           -- precursor Q-value (coerced string -> float)
+- ``EG.Qvalue``           -- precursor Q-value (float; strings are converted)
 - ``EG.IsDecoy``          -- decoy flag
 - ``PEP.StrippedSequence``-- peptide sequence
 - ``<quant_col>``         -- resolved quantity column (see quant selection)
@@ -34,6 +34,7 @@ from alphaphos.io.contaminants import (
     DEFAULT_CONTAMINANT_PREFIXES,
     filter_contaminants,
 )
+from alphaphos.io.spectronaut import _decoy_mask
 
 logger = logging.getLogger(__name__)
 
@@ -101,14 +102,18 @@ def read_spectronaut_long(
         the chain (MS2 → MS1 → auto) if the requested level is unavailable.
     pg_qvalue_max
         Protein-group Q-value cutoff; rows with ``PG.Qvalue`` above this are
-        dropped.  ``None`` disables the filter.  Default ``0.01``.
+        dropped, and so are rows without one (missing or not a number), as
+        in the phospho reader.  ``None`` disables the filter.  Default
+        ``0.01``.
     eg_qvalue_max
-        Precursor Q-value cutoff; rows with ``EG.Qvalue`` above this are
-        dropped.  ``EG.Qvalue`` is coerced string → float (Spectronaut
-        parquet exports sometimes ship it as string).  ``None`` disables.
-        Default ``0.01``.
+        Precursor Q-value cutoff; rows with ``EG.Qvalue`` above this, or
+        without one, are dropped.  ``EG.Qvalue`` is coerced string → float
+        (Spectronaut parquet exports sometimes ship it as string).  ``None``
+        disables.  Default ``0.01``.
     drop_decoys
-        Drop rows where ``EG.IsDecoy`` is True (if column present).
+        Drop rows where ``EG.IsDecoy`` is True (if column present).  The flag
+        may be boolean, 0 / 1 or the strings ``"True"`` / ``"False"``; a
+        missing flag counts as not a decoy.
     drop_contaminants
         Drop rows whose protein group is entirely contaminants (via the
         bundled MaxQuant ``contaminants.fasta`` plus the prefix patterns
@@ -128,6 +133,8 @@ def read_spectronaut_long(
         Precursor-level, filtered.  ``.attrs`` carries a full audit:
         ``n_rows_loaded``, ``n_rows_after_decoy``, ``n_rows_after_pg_q``,
         ``n_rows_after_eg_q``, ``n_rows_after_contaminants``, ``n_rows_final``,
+        ``n_rows_without_pg_qvalue`` / ``n_rows_without_eg_qvalue`` (rows a
+        Q-value filter dropped because they carry no Q-value),
         ``resolved_quant_column``, ``requested_quant_level``.
     """
     path = Path(path)
@@ -187,34 +194,50 @@ def read_spectronaut_long(
     if verbose:
         logger.info("read_spectronaut_long: loaded %d rows from %s", len(df), path.name)
 
-    # 5. Filter: decoys.
+    # 5. Filter: decoys.  The flag is parsed as in the phospho reader: a
+    # string column ("True" / "False") must not be cast with ``astype(bool)``,
+    # which is True for every non-empty string.
     if drop_decoys and "EG.IsDecoy" in df.columns:
-        mask = df["EG.IsDecoy"].fillna(False).astype(bool)
-        df = df.loc[~mask].copy()
+        df = df.loc[~_decoy_mask(df["EG.IsDecoy"])].copy()
     df.attrs["n_rows_after_decoy"] = len(df)
     if verbose and drop_decoys:
         logger.info("  after decoy drop: %d rows", len(df))
 
-    # 6. Filter: PG.Qvalue.
+    # Some exports store Q-values as strings ("2.97e-20"); the output carries
+    # numbers, whether or not a threshold is applied.
+    for column in ("PG.Qvalue", "EG.Qvalue"):
+        if column in df.columns and not pd.api.types.is_numeric_dtype(df[column]):
+            df[column] = pd.to_numeric(df[column], errors="coerce")
+
+    # 6. Filter: PG.Qvalue.  A row without a Q-value (missing or not a number)
+    # does not pass, as in the phospho reader: no evidence is not good evidence.
+    # The number of such rows is recorded and logged.
+    n_without_pg_q = 0
     if pg_qvalue_max is not None and "PG.Qvalue" in df.columns:
-        pg_q = pd.to_numeric(df["PG.Qvalue"], errors="coerce")
-        mask = pg_q <= pg_qvalue_max
-        # Rows with a NaN Q-value are conservatively kept (Spectronaut sometimes
-        # omits it for high-confidence PGs) -- matches the phospho reader's
-        # behaviour where a missing Q-value doesn't force a drop.
-        df = df.loc[mask.fillna(True)].copy()
+        n_without_pg_q = int(df["PG.Qvalue"].isna().sum())
+        df = df.loc[df["PG.Qvalue"] <= pg_qvalue_max].copy()
     df.attrs["n_rows_after_pg_q"] = len(df)
+    df.attrs["n_rows_without_pg_qvalue"] = n_without_pg_q
     if verbose and pg_qvalue_max is not None:
         logger.info("  after PG.Qvalue<=%.4g: %d rows", pg_qvalue_max, len(df))
 
-    # 7. Filter: EG.Qvalue (coerce string -> float).
+    # 7. Filter: EG.Qvalue.
+    n_without_eg_q = 0
     if eg_qvalue_max is not None and "EG.Qvalue" in df.columns:
-        eg_q = pd.to_numeric(df["EG.Qvalue"], errors="coerce")
-        mask = eg_q <= eg_qvalue_max
-        df = df.loc[mask.fillna(True)].copy()
+        n_without_eg_q = int(df["EG.Qvalue"].isna().sum())
+        df = df.loc[df["EG.Qvalue"] <= eg_qvalue_max].copy()
     df.attrs["n_rows_after_eg_q"] = len(df)
+    df.attrs["n_rows_without_eg_qvalue"] = n_without_eg_q
     if verbose and eg_qvalue_max is not None:
         logger.info("  after EG.Qvalue<=%.4g: %d rows", eg_qvalue_max, len(df))
+    if n_without_pg_q or n_without_eg_q:
+        logger.warning(
+            "read_spectronaut_long: %d row(s) without a PG.Qvalue and %d without an EG.Qvalue "
+            "were dropped by the Q-value filters (pass pg_qvalue_max=None / eg_qvalue_max=None "
+            "to keep them).",
+            n_without_pg_q,
+            n_without_eg_q,
+        )
 
     # 8. Filter: contaminants (reuses the shared PSM-level helper).
     if drop_contaminants and "PG.ProteinGroups" in df.columns:

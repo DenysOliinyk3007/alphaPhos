@@ -242,7 +242,11 @@ class TestObservedOnlyLayerHandling:
 
         a = self._sparse()
         res, on_off = ap.diff_exp_limma_observed_only(
-            a, condition_column="condition", comparison=("trt", "ctrl"), layer="other"
+            a,
+            condition_column="condition",
+            comparison=("trt", "ctrl"),
+            layer="other",
+            imputer="hybrid",
         )
         assert len(res) == int((on_off["call"] == "both").sum()) == a.n_vars
         assert not res["imputed_driven"].any()
@@ -253,7 +257,11 @@ class TestObservedOnlyLayerHandling:
         a = self._sparse()
         with pytest.raises(ValueError, match="layer=None"):
             ap.diff_exp_limma_observed_only(
-                a, condition_column="condition", comparison=("trt", "ctrl"), layer=None
+                a,
+                condition_column="condition",
+                comparison=("trt", "ctrl"),
+                layer=None,
+                imputer="hybrid",
             )
 
 

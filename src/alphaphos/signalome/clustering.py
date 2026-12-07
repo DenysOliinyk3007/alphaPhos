@@ -554,7 +554,7 @@ def cluster_sites(
     prediction_matrix
         (n_sites, n_kinases) DataFrame; rows are sites, columns are kinases,
         cells are per-site kinase-prediction scores.  Typically the output of
-        :func:`alphaphos.score_kinases` (``adata.varm["kinase_score_ser_thr"]``
+        :func:`alphaphos.kinase.score_kinases` (``adata.varm["kinase_score_ser_thr"]``
         or ``_tyrosine``).
     requested_module_count
         Skip the threshold-based selection and use this ``k`` directly.

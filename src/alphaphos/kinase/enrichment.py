@@ -43,7 +43,10 @@ Input conventions
 
 from __future__ import annotations
 
+import contextlib
 import logging
+import sys
+from collections.abc import Iterator
 from typing import Literal
 
 import pandas as pd
@@ -144,13 +147,49 @@ def _merge_in_seq(
     return out.reset_index(drop=True)
 
 
+_TOLERANT_ERROR_HANDLERS = frozenset(
+    {"replace", "backslashreplace", "ignore", "xmlcharrefreplace", "namereplace"}
+)
+
+
+@contextlib.contextmanager
+def _console_takes_any_character() -> Iterator[None]:
+    """Let the Kinase Library print its progress bar on any console.
+
+    The bar is drawn with block characters.  A Windows console or pipe in a
+    legacy code page (cp1252) cannot encode them: the write raises
+    ``UnicodeEncodeError`` and the enrichment fails although nothing is wrong
+    with the data.  While the library runs, a character that the stream
+    cannot encode is written as ``?``; the stream is restored afterwards.
+    """
+    changed = []
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        errors = getattr(stream, "errors", None)
+        encoding = (getattr(stream, "encoding", None) or "").lower().replace("-", "")
+        if reconfigure is None or encoding.startswith("utf") or errors in _TOLERANT_ERROR_HANDLERS:
+            continue
+        try:
+            reconfigure(errors="replace")
+        except (ValueError, OSError):
+            continue
+        changed.append((stream, errors))
+    try:
+        yield
+    finally:
+        for stream, errors in changed:
+            with contextlib.suppress(ValueError, OSError):
+                stream.reconfigure(errors=errors)
+
+
 def _run_pools(label: str, kin_types: tuple[str, ...], fn) -> dict[str, pd.DataFrame]:
     """Call ``fn(kin_type)`` per pool; warn on failures, raise if every pool failed."""
     out: dict[str, pd.DataFrame] = {}
     failures: dict[str, str] = {}
     for kt in kin_types:
         try:
-            out[kt] = fn(kt)
+            with _console_takes_any_character():
+                out[kt] = fn(kt)
         except Exception as exc:
             failures[kt] = f"{type(exc).__name__}: {exc}"
             logger.warning("%s(%s) failed: %s", label, kt, failures[kt])

@@ -12,6 +12,7 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 import pytest
+from scipy import stats
 
 pytest.importorskip("decoupler")
 
@@ -165,6 +166,76 @@ class TestKinaseActivitySynthetic:
         row_dn = result[result["kinase"] == "KIN_DOWN2"].iloc[0]
         assert row_up["score"] > 0
         assert row_dn["score"] < 0
+
+    def test_p_value_and_fdr_are_consistent(self):
+        # Twelve kinases with random substrates: a spread of p-values, so BH changes them.
+        rng = np.random.default_rng(11)
+        sites = [f"P{i:05d}_S{i + 1}" for i in range(600)]
+        diff_exp = pd.DataFrame({"log2fc": rng.normal(size=600)}, index=sites)
+        net = pd.DataFrame(
+            {
+                "source": np.repeat([f"K{k:02d}" for k in range(12)], 25),
+                "target": np.concatenate(
+                    [rng.choice(sites, size=25, replace=False) for _ in range(12)]
+                ),
+                "weight": 1.0,
+            }
+        )
+        for method in ("ulm", "mlm"):
+            result = kinase_activity(diff_exp, network=net, method=method, min_substrates=5)
+            assert len(result) == 12
+            expected = stats.false_discovery_control(result["p_value"].to_numpy(), method="bh")
+            np.testing.assert_allclose(result["fdr"].to_numpy(), expected)
+            assert (result["p_value"] <= result["fdr"]).all()
+            # MLM used to hand the raw p on as "fdr".
+            assert (result["p_value"] < result["fdr"]).any()
+
+    def test_ulm_p_value_is_that_of_a_regression_over_all_sites(self):
+        diff_exp, net = self._make_synthetic_result("KIN_UP5", "KIN_DOWN5")
+        result = kinase_activity(diff_exp, network=net, method="ulm", min_substrates=5)
+        row = result.set_index("kinase").loc["KIN_UP5"]
+        member = diff_exp.index.isin(net.loc[net["source"] == "KIN_UP5", "target"]).astype(float)
+        fit = stats.linregress(member, diff_exp["log2fc"].to_numpy())
+        assert row["score"] == pytest.approx(fit.slope / fit.stderr, rel=1e-4)
+        assert row["p_value"] == pytest.approx(fit.pvalue, rel=1e-3)
+
+    def test_untested_sites_are_left_out_and_counted(self):
+        diff_exp, net = self._make_synthetic_result("KIN_UP6", "KIN_DOWN6")
+        with_untested = diff_exp.copy()
+        untested = with_untested.index[::7]
+        with_untested.loc[untested, "log2fc"] = np.nan
+        result = kinase_activity(with_untested, network=net, method="ulm", min_substrates=5)
+        reference = kinase_activity(
+            diff_exp.drop(index=untested), network=net, method="ulm", min_substrates=5
+        )
+        pd.testing.assert_frame_equal(result, reference)
+        provenance = result.attrs["provenance"]
+        assert provenance["n_input_sites"] == len(diff_exp)
+        assert provenance["n_sites_tested"] == len(diff_exp) - len(untested)
+
+    def test_mlm_fits_kinases_with_identical_substrates_once(self):
+        diff_exp, net = self._make_synthetic_result("KIN_UP7", "KIN_DOWN7")
+        twin = net.loc[net["source"] == "KIN_UP7"].assign(source="KIN_TWIN")
+        result = kinase_activity(
+            diff_exp, network=pd.concat([net, twin]), method="mlm", min_substrates=5
+        ).set_index("kinase")
+        assert result.loc["KIN_TWIN", "score"] == result.loc["KIN_UP7", "score"]
+        assert result.loc["KIN_TWIN", "p_value"] == result.loc["KIN_UP7", "p_value"]
+        assert result.loc["KIN_UP7", "score"] > 5
+        assert result.attrs["provenance"]["identical_substrate_sets"] == [["KIN_TWIN", "KIN_UP7"]]
+        # The twin does not disturb the others.
+        alone = kinase_activity(diff_exp, network=net, method="mlm", min_substrates=5).set_index(
+            "kinase"
+        )
+        assert result.loc["KIN_DOWN7", "score"] == pytest.approx(alone.loc["KIN_DOWN7", "score"])
+
+    def test_mlm_refuses_sets_that_are_combinations_of_others(self):
+        diff_exp, net = self._make_synthetic_result("KIN_UP8", "KIN_DOWN8")
+        union = net.loc[net["source"].isin(["KIN_UP8", "KIN_DOWN8"])].assign(source="KIN_BOTH")
+        with pytest.raises(RuntimeError, match="ulm"):
+            kinase_activity(
+                diff_exp, network=pd.concat([net, union]), method="mlm", min_substrates=5
+            )
 
     def test_min_substrates_filter(self):
         diff_exp, net = self._make_synthetic_result("KIN_UP3", "KIN_DOWN3")
@@ -341,17 +412,26 @@ class TestEGFRealData:
             f"top-20 overlap between OmniPath and PTM-DB is only {len(overlap)}"
         )
 
-    def test_mlm_error_message_when_singular(self, egf_result):
-        # OmniPath at default filtering is dense enough that MLM's design
-        # matrix is singular. The error message must point users at ULM.
-        with pytest.raises(RuntimeError, match="ulm"):
-            kinase_activity(
-                egf_result,
-                method="mlm",
-                network="omnipath",
-                min_substrates=5,
-                cache_path=OMNIPATH_CACHE,
-            )
+    def test_mlm_runs_on_omnipath_once_identical_sets_are_merged(self, egf_result):
+        # OmniPath at default filtering holds kinases with identical tested
+        # substrates, which used to make MLM's design singular.
+        ksea = kinase_activity(
+            egf_result,
+            method="mlm",
+            network="omnipath",
+            min_substrates=5,
+            cache_path=OMNIPATH_CACHE,
+        )
+        groups = ksea.attrs["provenance"]["identical_substrate_sets"]
+        assert groups, "expected kinases with identical substrate sets in OmniPath"
+        by_kinase = ksea.set_index("kinase")
+        for members in groups:
+            present = [m for m in members if m in by_kinase.index]
+            assert by_kinase.loc[present, "score"].nunique() <= 1
+        # No runaway scores from near-collinear columns.
+        assert ksea["score"].abs().max() < 100
+        assert (ksea["fdr"] >= ksea["p_value"] - 1e-12).all()
+        assert "MAPKAPK2" in set(ksea.sort_values("score", ascending=False).head(10)["kinase"])
 
     def test_mlm_succeeds_on_high_confidence_ptm_db(self, egf_result):
         # A smaller / higher-confidence network is what MLM wants.

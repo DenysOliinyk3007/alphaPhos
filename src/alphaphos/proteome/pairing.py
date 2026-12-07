@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import logging
 import re
+from collections.abc import Iterable
 from typing import Literal
 
 import anndata as ad
@@ -203,15 +204,42 @@ def phospho_over_proteome(
 # ---------------------------------------------------------------------------
 
 
+def well_id(name: str) -> str | None:
+    """The 96-well plate position (``A1`` .. ``H12``) a run name ends with, or ``None``.
+
+    Matches ``..._A1`` and ``..._A1_<one tag>`` (e.g. a re-run suffix), the
+    DVP / queueMaker naming that :func:`phospho_over_proteome` pairs on.
+    """
+    m = _WELL_ID_RE.search(str(name))
+    return f"{m.group(1)}{m.group(2)}" if m else None
+
+
+def match_runs_by_well(phospho_runs: Iterable[str], proteome_runs: Iterable[str]) -> dict[str, str]:
+    """``{proteome_run: phospho_run}`` for wells found exactly once on each side.
+
+    Lenient where :func:`phospho_over_proteome` is strict: runs without a
+    well ID, and wells that occur more than once on either side (ambiguous),
+    are left out instead of raising, so a caller can match what it can and
+    ask about the rest.
+    """
+
+    def unique_wells(runs: Iterable[str]) -> dict[str, str]:
+        by_well: dict[str, list[str]] = {}
+        for run in runs:
+            well = well_id(run)
+            if well is not None:
+                by_well.setdefault(well, []).append(str(run))
+        return {well: names[0] for well, names in by_well.items() if len(names) == 1}
+
+    phospho = unique_wells(phospho_runs)
+    proteome = unique_wells(proteome_runs)
+    return {proteome[w]: phospho[w] for w in proteome if w in phospho}
+
+
 def _pair_by_well(phos_names: pd.Index, prot_names: pd.Index) -> dict[str, str]:
     """Return ``{phos_sample: prot_sample}`` via trailing DVP well-ID match."""
-
-    def _extract(name: str) -> str | None:
-        m = _WELL_ID_RE.search(str(name))
-        return f"{m.group(1)}{m.group(2)}" if m else None
-
-    phos_well = {_extract(n): n for n in phos_names if _extract(n) is not None}
-    prot_well = {_extract(n): n for n in prot_names if _extract(n) is not None}
+    phos_well = {well_id(n): n for n in phos_names if well_id(n) is not None}
+    prot_well = {well_id(n): n for n in prot_names if well_id(n) is not None}
     if not phos_well:
         raise ValueError(
             "phospho_over_proteome: sample_pairing='auto' could not extract any "

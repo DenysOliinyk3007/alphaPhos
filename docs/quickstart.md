@@ -13,7 +13,7 @@ If this quickstart works end-to-end on your machine, the rest of the package is 
 
 ## 0. Prerequisites
 
-- Python 3.10, 3.11, or 3.12
+- Python 3.10 to 3.13
 - `git` on your PATH (for the install command below)
 - A fresh virtual environment recommended
 
@@ -32,7 +32,6 @@ Currently alpha; the quickstart uses a bundled test fixture (EGF Spectronaut TSV
 ```bash
 git clone https://github.com/DenysOliinyk3007/alphaPhos.git
 cd alphaPhos
-git checkout add-large-batch-handling   # until this branch is merged to main
 
 pip install -e ".[stats]"    # base + differential-expression deps (inmoose + patsy)
 ```
@@ -43,7 +42,7 @@ To verify:
 
 ```python
 import alphaphos as ap
-print(ap.__version__)   # should print '0.25.0' or newer
+print(ap.__version__)   # should print '0.25.1' or newer
 ```
 
 **Optional extras** (skip for the quickstart; needed for deep-learning imputation, kinase enrichment, UMAP, and the QC dashboard):
@@ -250,7 +249,7 @@ limma_result, on_off_table = ap.diff_exp_limma_observed_only(
 # 7. Inspect
 print("Top 10 by FDR:")
 print(limma_result.sort_values("fdr").head(10)[
-    ["log2FC", "pvalue", "fdr", "n_observed_treatment", "n_observed_control"]
+    ["log2fc", "p_value", "fdr", "n_observed_treatment", "n_observed_control"]
 ])
 print("\nDetection-only hits:")
 detection_only = on_off_table[on_off_table["call"].isin(["on_in_treatment", "on_in_control"])]

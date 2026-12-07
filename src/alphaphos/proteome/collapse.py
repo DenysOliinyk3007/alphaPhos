@@ -50,9 +50,12 @@ def collapse_proteome(
         - ``"top3"``: sum of the three most intense precursors per (sample,
           PG).  Approximates the "iBAQ-lite" convention some labs use.
     min_precursors
-        If set, drop protein groups whose (sample-level) precursor count in
-        *any* sample is below this threshold.  ``None`` (default) disables
-        the filter.  Typical value ``2``.
+        If set, keep a protein group only if at least one sample quantifies
+        it with this many precursors; a group that never reaches the count
+        is dropped from every sample.  The filter acts on the group, not on
+        single values: a kept group keeps its value in the samples where
+        fewer precursors were seen.  ``None`` (default) disables the filter.
+        Typical value ``2``.
     quant_column
         Override the quantitative column name.  Default: read from
         ``prec_df.attrs["resolved_quant_column"]``.

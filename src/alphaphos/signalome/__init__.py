@@ -29,7 +29,7 @@ Single-call entry point
 
     import alphaphos as ap
 
-    # Given an AnnData that has run through ap.score_kinases().  Build the
+    # Given an AnnData that has run through ap.kinase.score_kinases().  Build the
     # [0, 1] input (Yaffe percentile / 100, kinases with confident substrates
     # among the sites of interest) and run:
     matrix = ap.signalome.prediction_matrix_from_adata(adata, sites=significant_sites)

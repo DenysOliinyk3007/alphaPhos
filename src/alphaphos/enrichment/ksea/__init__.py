@@ -12,6 +12,7 @@ bring-your-own via a DataFrame.
 """
 
 from alphaphos.enrichment.ksea.activity import kinase_activity
+from alphaphos.enrichment.ksea.calibrated import kinase_activity_calibrated
 from alphaphos.enrichment.ksea.network import (
     fetch_omnipath_ks_network,
     load_ptm_ks_network,
@@ -20,6 +21,7 @@ from alphaphos.enrichment.ksea.network import (
 
 __all__ = [
     "kinase_activity",
+    "kinase_activity_calibrated",
     "fetch_omnipath_ks_network",
     "load_ptm_ks_network",
     "validate_network",

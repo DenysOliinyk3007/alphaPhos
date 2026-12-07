@@ -83,6 +83,7 @@ from alphaphos.preprocess.impute import impute_hybrid, impute_knn_site_based
 from alphaphos.preprocess.impute_pimms import impute_pimms
 from alphaphos.recommend import recommend_pipeline
 from alphaphos.signalome import SignalomeResult, build_signalome
+from alphaphos.stats.diagnostics import calibration_check, p_value_diagnostics
 from alphaphos.stats.diff_exp import (
     DEFAULT_STATS_SETTINGS,
     anova_hits,
@@ -90,11 +91,13 @@ from alphaphos.stats.diff_exp import (
     diff_exp_limma,
     diff_exp_limma_contrasts,
 )
+from alphaphos.stats.methods import methods_text
 from alphaphos.stats.on_off import (
     annotate_imputed_provenance,
     diff_exp_limma_observed_only,
     on_off_detection,
 )
+from alphaphos.stats.protein_adjust import adjust_for_protein, diff_exp_protein_adjusted
 
 
 # QC dashboard: only imported lazily to avoid pulling bokeh at package import.
@@ -138,6 +141,11 @@ __all__ = [
     "diff_exp_limma_contrasts",
     "diff_exp_limma_observed_only",
     "diff_exp_anova",
+    "diff_exp_protein_adjusted",
+    "adjust_for_protein",
+    "calibration_check",
+    "p_value_diagnostics",
+    "methods_text",
     "on_off_detection",
     "annotate_imputed_provenance",
     "anova_hits",

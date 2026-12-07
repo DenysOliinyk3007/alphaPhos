@@ -48,10 +48,13 @@ def get_pca_dataframe(
         raise KeyError("adata.obsm['X_pca'] not found. Run alphaphos.dimred.pca(adata) first.")
     scores = np.asarray(adata.obsm["X_pca"])
     k = scores.shape[1] if n_components is None else min(n_components, scores.shape[1])
+    # copy=True: the frame is the caller's to edit (flip a sign, rescale for
+    # a plot) without changing adata.obsm.
     df = pd.DataFrame(
         scores[:, :k],
         columns=[f"PC{i + 1}" for i in range(k)],
         index=adata.obs_names.astype(str),
+        copy=True,
     )
     if include_obs and adata.obs.shape[1] > 0:
         df = df.join(adata.obs)
@@ -83,6 +86,7 @@ def get_tsne_dataframe(
         coords,
         columns=[f"tSNE{i + 1}" for i in range(coords.shape[1])],
         index=adata.obs_names.astype(str),
+        copy=True,
     )
     if include_obs and adata.obs.shape[1] > 0:
         df = df.join(adata.obs)
@@ -109,6 +113,7 @@ def get_umap_dataframe(
         coords,
         columns=[f"UMAP{i + 1}" for i in range(coords.shape[1])],
         index=adata.obs_names.astype(str),
+        copy=True,
     )
     if include_obs and adata.obs.shape[1] > 0:
         df = df.join(adata.obs)
@@ -151,6 +156,7 @@ def get_pca_loadings(
         loadings[:, :k],
         columns=[f"PC{i + 1}" for i in range(k)],
         index=adata.var_names.astype(str),
+        copy=True,
     )
     if top_n_per_pc is not None:
         keep_idx: set[int] = set()

@@ -130,6 +130,68 @@ class TestOnOffDetection:
         assert list(out["n_observed_treatment"]) == [3, 3]
         assert list(out["n_observed_control"]) == [3, 2]
 
+    def test_detection_p_value_is_fisher_exact(self):
+        adata = _make_adata(
+            n_treatment=5,
+            n_control=5,
+            n_features=4,
+            obs_pattern={
+                0: ([True] * 5, [False] * 5),  # 5/5 vs 0/5
+                1: ([True] * 4 + [False], [True] + [False] * 4),  # 4/5 vs 1/5
+                2: ([True] * 5, [True] * 5),  # seen everywhere
+                3: ([False] * 5, [False] * 5),  # seen nowhere
+            },
+        )
+        out = on_off_detection(
+            adata, condition_column="condition", comparison=("treatment", "control")
+        )
+        # Hypergeometric by hand: C(10, 5) = 252 tables; the two extreme ones for 5/0, and
+        # those at least as extreme as 4/1 are 2 * (1 + 25).
+        np.testing.assert_allclose(out["detection_p_value"], [2 / 252, 52 / 252, 1.0, 1.0])
+        provenance = out.attrs["provenance"]
+        assert provenance["min_attainable_detection_p"] == pytest.approx(2 / 252)
+        # Only the two partly-detected features are corrected for.
+        assert provenance["n_detection_tests"] == 2
+        np.testing.assert_allclose(out["detection_fdr"], [4 / 252, 52 / 252, 1.0, 1.0])
+
+    def test_three_vs_three_cannot_be_significant(self):
+        adata = _make_adata(
+            n_treatment=3,
+            n_control=3,
+            n_features=2,
+            obs_pattern={0: ([True] * 3, [False] * 3)},
+        )
+        out = on_off_detection(
+            adata,
+            condition_column="condition",
+            comparison=("treatment", "control"),
+            min_observed_per_group=2,
+        )
+        assert out["call"].iloc[0] == "on_in_treatment"
+        # The clearest pattern the design allows: 2 of C(6, 3) = 20 tables.
+        assert out["detection_p_value"].iloc[0] == pytest.approx(0.1)
+        assert out.attrs["provenance"]["min_attainable_detection_p"] == pytest.approx(0.1)
+        assert out["detection_fdr"].iloc[1] == 1.0
+
+    def test_detection_test_is_symmetric_in_the_groups(self):
+        adata = _make_adata(
+            n_treatment=6,
+            n_control=4,
+            n_features=2,
+            obs_pattern={
+                0: ([True] * 5 + [False], [False] * 4),
+                1: ([False] * 6, [True] * 3 + [False]),
+            },
+        )
+        forward = on_off_detection(
+            adata, condition_column="condition", comparison=("treatment", "control")
+        )
+        backward = on_off_detection(
+            adata, condition_column="condition", comparison=("control", "treatment")
+        )
+        np.testing.assert_allclose(forward["detection_p_value"], backward["detection_p_value"])
+        assert (forward["detection_p_value"] < 0.05).all()
+
     def test_bad_contrast_raises(self):
         adata = _make_adata()
         with pytest.raises(ValueError, match="Level"):
@@ -247,6 +309,14 @@ class TestObservedOnlyLimmaWrapper:
         assert "imputed_driven" in result.columns
         # By construction the strict filter means no imputed-driven hits
         assert not result["imputed_driven"].any()
+
+    def test_default_tests_observed_values_without_imputing(self):
+        import inspect
+
+        # Given the function's defaults (changed in 0.25.1)
+        default = inspect.signature(diff_exp_limma_observed_only).parameters["imputer"].default
+        # Then nothing is imputed unless an imputer is named
+        assert default is None
 
     def test_raises_when_nothing_testable(self):
         adata = _make_adata(

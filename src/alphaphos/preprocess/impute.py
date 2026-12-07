@@ -22,6 +22,13 @@ return it, so ``ap.impute_hybrid(adata)`` and ``adata = ap.impute_hybrid(adata)`
 both work.  Pass ``copy=True`` to receive a fresh copy instead.  Both require a
 complete-features matrix — call :func:`alphaphos.filter_by_completeness` first.
 
+The measured values are overwritten, so both leave a record of what they did:
+``adata.layers["is_imputed"]`` is ``True`` where a missing value was replaced
+and ``adata.uns["alphaphos"]["imputation"]`` names the method and its
+parameters (:func:`record_imputation`).  The differential tests read the two,
+so a result table -- and the methods paragraph written from it -- says when
+imputed values were tested.
+
 The site-based KNN direction is established as correct for phospho 3v3
 designs in ``docs/benchmark/_run_imputation_benchmark.py``. The hybrid
 is the statistically-defensible default for new analyses (it uses each
@@ -37,7 +44,12 @@ from typing import TYPE_CHECKING, Literal
 import numpy as np
 import pandas as pd
 
-from alphaphos.constants import LAYER_INTENSITY_LOG2
+from alphaphos.constants import (
+    LAYER_INTENSITY_LOG2,
+    LAYER_IS_IMPUTED,
+    UNS_ALPHAPHOS,
+    UNS_IMPUTATION,
+)
 
 if TYPE_CHECKING:
     import anndata as ad
@@ -75,6 +87,57 @@ def _write_back(adata: ad.AnnData, layer: str | None, values: np.ndarray) -> Non
     adata.layers[layer] = values
     if layer == LAYER_INTENSITY_LOG2:
         adata.X = values.copy()
+
+
+def record_imputation(
+    adata: ad.AnnData,
+    *,
+    filled: np.ndarray,
+    method: str,
+    layer: str | None,
+    parameters: dict,
+) -> None:
+    """Mark the cells an imputer filled and record how it filled them.
+
+    ``adata.layers["is_imputed"]`` is set to ``True`` where ``filled`` is
+    ``True``; cells marked by an earlier call stay marked.
+    ``adata.uns["alphaphos"]["imputation"]`` gets the methods used so far
+    (``"methods"``), the parameters of each (``"parameters"``), the slot
+    this call wrote (``"layer"``, ``"X"`` for ``layer=None``) and the number
+    and share of marked cells.  A call that filled nothing leaves an
+    existing record as it is.
+
+    Any function that replaces missing values in an alphaPhos ``AnnData``
+    should call this: :func:`alphaphos.diff_exp_limma` and its siblings
+    report the imputation only when they find the mask.
+    """
+    from alphaphos._version import __version__
+
+    filled = np.asarray(filled, dtype=bool)
+    if filled.shape != adata.shape:
+        raise ValueError(f"filled has shape {filled.shape}, the AnnData has shape {adata.shape}.")
+    mask = filled
+    if LAYER_IS_IMPUTED in adata.layers:
+        mask = filled | np.asarray(adata.layers[LAYER_IS_IMPUTED], dtype=bool)
+    adata.layers[LAYER_IS_IMPUTED] = mask
+    if not filled.any():
+        return
+
+    namespace = adata.uns.setdefault(UNS_ALPHAPHOS, {})
+    earlier = namespace.get(UNS_IMPUTATION) or {}
+    methods = [str(m) for m in earlier.get("methods", ())]
+    if method not in methods:
+        methods.append(method)
+    all_parameters = dict(earlier.get("parameters", {}))
+    all_parameters[method] = dict(parameters)
+    namespace[UNS_IMPUTATION] = {
+        "methods": methods,
+        "parameters": all_parameters,
+        "layer": "X" if layer is None else layer,
+        "n_imputed_values": int(mask.sum()),
+        "fraction_imputed": float(mask.mean()),
+        "alphaphos_version": __version__,
+    }
 
 
 def _site_knn_impute(
@@ -157,6 +220,13 @@ def impute_knn_site_based(
     imputed = _site_knn_impute(X, n_neighbors=k, weights=weights)
 
     _write_back(adata, layer, imputed)
+    record_imputation(
+        adata,
+        filled=np.isnan(X),
+        method="knn_site_based",
+        layer=layer,
+        parameters={"n_neighbors": int(k), "weights": weights},
+    )
     return adata
 
 
@@ -248,6 +318,7 @@ def impute_hybrid(
     if not missing_mask.any():
         # Nothing to do
         _write_back(adata, layer, X)
+        record_imputation(adata, filled=missing_mask, method="hybrid", layer=layer, parameters={})
         if return_audit:
             return adata, pd.DataFrame(columns=["sample_idx", "site_idx", "strategy"])
         return adata
@@ -322,6 +393,25 @@ def impute_hybrid(
     )
 
     _write_back(adata, layer, out)
+    record_imputation(
+        adata,
+        filled=missing_mask,
+        method="hybrid",
+        layer=layer,
+        parameters={
+            "mnar_threshold_percentile": float(mnar_threshold_percentile),
+            "mnar_threshold_intensity": threshold,
+            "knn_n_neighbors": int(
+                knn_n_neighbors if knn_n_neighbors is not None else max(1, int(np.sqrt(n_samples)))
+            ),
+            "knn_weights": knn_weights,
+            "gaussian_std_offset": float(gaussian_std_offset),
+            "gaussian_std_factor": float(gaussian_std_factor),
+            "gaussian_seed": int(gaussian_seed),
+            "n_knn": n_mar,
+            "n_gaussian": n_mnar,
+        },
+    )
 
     if return_audit:
         rows = []

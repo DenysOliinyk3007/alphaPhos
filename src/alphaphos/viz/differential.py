@@ -29,12 +29,17 @@ def volcano_categories(
     fdr_threshold: float = 0.05,
     log2fc_threshold: float = 1.0,
 ) -> pd.Series:
-    """Per-site volcano category (``sig_up`` / ``sig_down`` / ``almost_*`` / ``ns``)."""
+    """Per-site volcano category (``sig_up`` / ``sig_down`` / ``almost_*`` / ``ns``).
+
+    Rows without an FDR were not tested and are called ``not_tested``, not
+    ``ns``: "not significant" is a statement about a test that was run.
+    """
     fc = result["log2fc"].to_numpy(dtype=float)
-    sig = result["fdr"].to_numpy(dtype=float) < fdr_threshold
+    fdr = result["fdr"].to_numpy(dtype=float)
+    sig = fdr < fdr_threshold
     cat = np.select(
-        [~sig, fc >= log2fc_threshold, fc <= -log2fc_threshold, fc > 0],
-        ["ns", "sig_up", "sig_down", "almost_up"],
+        [np.isnan(fdr), ~sig, fc >= log2fc_threshold, fc <= -log2fc_threshold, fc > 0],
+        ["not_tested", "ns", "sig_up", "sig_down", "almost_up"],
         default="almost_down",
     )
     return pd.Series(cat, index=result.index, name="volcano_category")

@@ -4,7 +4,7 @@ Landing page for new users.  Read this first: it inventories the public
 API and walks a decision tree from raw MS output to publication-ready
 tables and figures.
 
-Version-tied to **alphaPhos 0.25.0** (October 2026); check `ap.__version__`
+Version-tied to **alphaPhos 0.25.1** (December 2026); check `ap.__version__`
 on a newer release.  Per-module deep dives live under
 [`docs/modules/`](modules/); an alpha-tester onboarding note is at
 [`docs/alpha-tester-guide.md`](alpha-tester-guide.md); the "why these
@@ -117,7 +117,7 @@ for Class-I filtering, completeness, and imputer choice.
 
 ```
 "How do samples cluster?"
-    ├── ap.dimred.pca(..., method="standard"|"nipals"|"ppca")
+    ├── ap.dimred.pca(..., handle_missing="nipals"|"ppca")   (complete matrix: leave it out)
     ├── ap.dimred.get_pca_dataframe   (samples with PC coords)
     ├── ap.dimred.sample_distance     (distance matrix)
     ├── ap.dimred.hierarchical_cluster
@@ -154,7 +154,7 @@ for Class-I filtering, completeness, and imputer choice.
 
 "What phospho MODULES / kinase network exist?"
     └── ap.build_signalome(prediction_matrix, kinase_substrates=..., ...)
-        (input: adata.varm["kinase_score_ser_thr"] from ap.kinase.library.score_kinases)
+        (input: ap.signalome.prediction_matrix_from_adata(adata), after ap.kinase.score_kinases(adata))
         Returns SignalomeResult with:
           .site_assignments   per-site: module_id, top_kinase, ties
           .protein_modules    protein -> module_id
@@ -164,10 +164,11 @@ for Class-I filtering, completeness, and imputer choice.
           .clustering         Ward tree + module-count selection diagnostics
 
 "Map mouse sites to human orthologs?"
-    └── ap.orthology.map_to_human(adata, target_fasta="human.fasta")
+    └── ap.orthology.map_to_human(adata, human_fasta="human.fasta")
 
 "Dose-response curve fitting?"
-    └── ap.dose_response.fit_dose_response  (optional `curve_curator` dep)
+    └── alphaphos.dose_response.fit_dose_response(adata, output_root=...)
+        (`import alphaphos.dose_response` first; optional `curve_curator` dep)
 ```
 
 ### Level 5 -- Bridge helpers (often overlooked)
@@ -263,14 +264,15 @@ for name, df in per_contrast.items():
 # After Workflow A / B steps 1-2 (adata is filtered + imputed):
 adata = ap.add_kinase_windows(adata, fasta_path="resources/fastas/human.fasta")
 
-from alphaphos.kinase.library import score_kinases
-score_kinases(adata)   # populates adata.varm["kinase_score_ser_thr"]
+ap.kinase.score_kinases(adata)   # populates adata.varm["kinase_percentile_ser_thr"] (+ raw scores)
 
-# Signalome on the S/T branch (the larger one for most human studies)
-mask = adata.varm["kinase_score_ser_thr"].notna().any(axis=1)
+# Signalome on the S/T branch (the larger one for most human studies).  The input is the
+# percentile matrix on a [0, 1] scale, not the raw log2 scores (those give uniform modules).
+matrix = ap.signalome.prediction_matrix_from_adata(adata, pool="ser_thr")
 result = ap.build_signalome(
-    adata.varm["kinase_score_ser_thr"].loc[mask],
-    scoring_mode="auto",      # exact for n<=5000, sampled otherwise
+    matrix,
+    substrate_support_cutoff=0.9,   # cell > 0.9 = substrate (top-10 % percentile)
+    scoring_mode="auto",            # exact for n<=5000, sampled otherwise
     network_correlation_threshold=0.5,
 )
 
@@ -313,8 +315,9 @@ adata_norm = ap.proteome.phospho_over_proteome(
   variants of `canonicalise_site_ids`; prefer the latter in normal flows.
 - **`ap.enrichment.load_ev2` / `load_ev3` / `score_against_ev3`** --
   ev2 / ev3 validation harness (matches a PhosPy-derived benchmark).
-- **`ap.dose_response.fit_dose_response`** -- CurveCurator wrapper for
-  compound / time-course dose-response studies.
+- **`alphaphos.dose_response.fit_dose_response`** -- CurveCurator wrapper for
+  compound / time-course dose-response studies (`import alphaphos.dose_response`; the
+  subpackage is not loaded by `import alphaphos`).
 
 ---
 

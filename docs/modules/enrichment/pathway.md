@@ -19,6 +19,13 @@ smaller than the genome. Defaults enforce a phosphoproteome-restricted backgroun
 (all sites tested in `diff_exp_result`), and a proteome background is preferred whenever
 one is available.
 
+**Your gene lists leave the machine.** The test is computed by the Enrichr web service:
+`gseapy` uploads the foreground gene symbols and the background gene symbols to
+`maayanlab.cloud`. No intensities, sample names or site positions are sent, but a gene list
+of an unpublished experiment is. For an analysis that stays local, use
+[`ap.enrichment.ora`](index.md#also-in-this-module) with gene sets on disk, or
+[`pathway_gsea`](pathway_gsea.md), which only downloads the libraries and computes locally.
+
 ## Signature
 
 ```python
@@ -74,7 +81,7 @@ Gene field.
 
 | Input | Effect | When to use |
 | --- | --- | --- |
-| `"phosphoproteome"` (default) | Every parseable gene in `diff_exp_result.index`. | Default -- when no proteome data is available. |
+| `"phosphoproteome"` (default) | Every parseable gene of the rows that were **tested** (finite `fdr_col`). Sites without a test -- too few observations in a group -- could never be hits, so they do not belong in the universe; `provenance["n_rows_not_tested"]` counts them. | Default -- when no proteome data is available. |
 | `list[str]` / `pd.DataFrame` with `gene` column | Caller-supplied genes. | **Preferred** -- pass proteome-identified genes here when you have them. |
 | `"genome"` | Enrichr's whole-genome default. Emits `UserWarning`. | Deliberate opt-in only; overstates enrichment for phospho data. |
 
@@ -113,7 +120,7 @@ A `pd.DataFrame`, sorted by `fdr` ascending within each `direction` + `library` 
 | `n_background` | int | Size of the background universe used. |
 
 `result.attrs["provenance"]` carries: `libraries`, `background_type`
-(`"phosphoproteome"`/`"custom"`/`"genome"`), `n_background_genes`,
+(`"phosphoproteome"`/`"custom"`/`"genome"`), `n_background_genes`, `n_rows_not_tested`,
 `fdr_threshold`, `log2fc_threshold`, `direction`, `organism`,
 `n_foreground_per_direction`, `gseapy_version`.
 

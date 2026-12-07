@@ -16,8 +16,20 @@ typical phospho data.
 substrate sharing across kinases by fitting all kinases as covariates
 in one joint regression.  Useful when many kinases share substrates.
 
-Both methods return BH-adjusted FDR (decoupler applies this internally
-across all tested kinases for the contrast).
+Both methods return a nominal ``p_value`` and its Benjamini-Hochberg
+``fdr`` across the tested kinases.
+
+**How far to trust these p-values.**  ULM and MLM treat the sites as
+independent observations.  Substrates of one kinase are not: they rise and
+fall together between samples for reasons unrelated to the comparison
+(mean residual correlation 0.03-0.11 within the larger substrate sets of a
+patient tissue cohort), so the kinase score varies more than the model
+assumes.  On comparisons between randomly split patients of one disease
+group of that cohort -- where no kinase differs -- the ULM test gave
+p < 0.05 for 16 % of the kinases and at least one kinase at FDR < 0.05 in
+three of four comparisons.  Read the scores as a ranking; for p-values that
+hold, use :func:`alphaphos.enrichment.kinase_activity_calibrated`, which
+measures the null spread of every kinase score on the data.
 """
 
 from __future__ import annotations
@@ -28,6 +40,7 @@ from typing import Literal
 
 import numpy as np
 import pandas as pd
+from scipy import stats
 
 from alphaphos.enrichment.db import site_id
 from alphaphos.enrichment.ksea.network import (
@@ -103,14 +116,26 @@ def kinase_activity(
 
     - ``score`` -- signed activity (the ULM / MLM t-value; positive =
       activated, negative = inhibited)
-    - ``fdr`` -- BH-adjusted p across all kinases in this run (decoupler
-      2.x returns adjusted p only; verified against a manual univariate fit
-      + BH -- there is no nominal ``p_value`` column)
+    - ``p_value`` -- nominal two-sided p of the score.  It assumes
+      independent sites and is too small on real data (see the module
+      notes).
+    - ``fdr`` -- Benjamini-Hochberg over the kinases of this run
     - ``n_substrates`` -- substrates observed in ``diff_exp_result``
     - ``direction`` -- ``"up"`` if score >= 0 else ``"down"``
 
+    Rows of ``diff_exp_result`` without a statistic (sites that were not
+    tested) are left out; the universe is the tested sites.
+
+    Kinases whose substrate sets are identical among the tested sites cannot
+    be told apart.  ULM gives them the same score.  MLM cannot be fitted
+    with both in the model, so one of them is fitted and the result is
+    reported for each; ``.attrs["provenance"]["identical_substrate_sets"]``
+    lists the groups.
+
     ``result.attrs["provenance"]`` records method, network source,
-    seed, decoupler version, n_kinases_tested.
+    seed, decoupler version, the number of sites that entered
+    (``n_sites_tested``, ``n_sites_used`` after merging multiplicity
+    variants), n_kinases_tested.
     """
     if method not in ("ulm", "mlm"):
         raise ValueError(f"method must be 'ulm' or 'mlm', got {method!r}")
@@ -155,6 +180,12 @@ def kinase_activity(
         )
     stat_aligned = stat_series.reindex(canonical.index).dropna()
     canonical = canonical.loc[stat_aligned.index]
+    n_tested = len(stat_aligned)
+    if n_tested == 0:
+        raise ValueError(
+            f"Column {stat_col!r} holds no finite value for any site with a usable id: "
+            "nothing was tested."
+        )
 
     # decoupler's ULM/MLM want a (n_observations, n_features) matrix.
     # For a single contrast we build a 1-row matrix.
@@ -186,8 +217,15 @@ def kinase_activity(
     )
 
     fn = dc.mt.ulm if method == "ulm" else dc.mt.mlm
+    fit_net, identical = net, {}
+    if method == "mlm":
+        # Two kinases with the same substrates among the tested sites make the
+        # joint regression singular (or, when it survives numerically, give
+        # both an absurd score).  Fit one per group and report it for all.
+        fit_net, identical = _collapse_identical_sets(net, present=set(data.columns))
+        _refuse_collinear_kinases(fit_net, sites=list(data.columns), min_substrates=min_substrates)
     try:
-        score_df, padj_df = fn(data=data, net=net, tmin=min_substrates, verbose=False)
+        score_df, padj_df = fn(data=data, net=fit_net, tmin=min_substrates, verbose=False)
     except np.linalg.LinAlgError as exc:
         # MLM fails on rank-deficient designs -- happens when the network has
         # many overlapping-substrate kinases (typical of OmniPath).  ULM has
@@ -202,15 +240,32 @@ def kinase_activity(
         ) from exc
 
     # Reshape to per-kinase output
-    result = pd.DataFrame(
-        {
-            "score": score_df.iloc[0],
-            "fdr": padj_df.iloc[0],
-        }
-    )
-    # decoupler 2.x returns BH-adjusted p-values only (checked against a
-    # manual univariate fit + BH), so `fdr` is the honest name and there is
-    # no nominal p column.
+    score = score_df.iloc[0].astype(float)
+    if method == "ulm":
+        # decoupler returns BH-adjusted values only for ULM.  The nominal p is
+        # that of the slope's t-value in a regression over all sites.
+        p_value = pd.Series(
+            2.0 * stats.t.sf(np.abs(score.to_numpy()), data.shape[1] - 2), index=score.index
+        )
+    else:
+        # ... and unadjusted values only for MLM (it used to be passed on as "fdr").
+        p_value = padj_df.iloc[0].astype(float)
+    fdr = pd.Series(np.nan, index=score.index)
+    finite = p_value.notna().to_numpy()
+    if finite.any():
+        fdr[finite] = stats.false_discovery_control(p_value[finite].to_numpy(), method="bh")
+    result = pd.DataFrame({"score": score, "p_value": p_value, "fdr": fdr})
+    if identical:
+        # Every member of a group of indistinguishable kinases gets the fit of
+        # its representative; BH above counted the group once.
+        extra = [
+            result.loc[[representative]].rename(index={representative: member})
+            for representative, members in identical.items()
+            if representative in result.index
+            for member in members[1:]
+        ]
+        if extra:
+            result = pd.concat([result, *extra])
     result.index.name = "kinase"
 
     substrates_by_kinase = _substrates_per_kinase(net, present=set(data.columns))
@@ -228,8 +283,11 @@ def kinase_activity(
         "min_substrates": min_substrates,
         "n_input_sites": n_input,
         "n_canonicalised_sites": n_matched,
+        "n_sites_tested": n_tested,
+        "n_sites_used": int(data.shape[1]),
         "n_overlap_with_network": len(overlap),
         "n_kinases_tested": len(result),
+        "identical_substrate_sets": [members for members in identical.values() if len(members) > 1],
         "seed": seed,
         "decoupler_version": getattr(dc, "__version__", None),
     }
@@ -324,6 +382,69 @@ def _dedup_columns_by_abs_max(data: pd.DataFrame) -> pd.DataFrame:
         index=data.index,
         columns=list(abs_max_per_col.keys()),
     ).astype(float)
+
+
+def _collapse_identical_sets(
+    net: pd.DataFrame, *, present: set[str]
+) -> tuple[pd.DataFrame, dict[str, list[str]]]:
+    """Keep one kinase of every group with identical substrates (and weights).
+
+    Returns the reduced network and ``{representative: [members...]}``, the
+    representative first; kinases that are alone map to themselves.
+    """
+    scoped = net.loc[net["target"].isin(present)]
+    weights = scoped["weight"] if "weight" in scoped.columns else pd.Series(1.0, scoped.index)
+    signature: dict[str, set[tuple[str, float]]] = {}
+    for source, target, weight in zip(scoped["source"], scoped["target"], weights, strict=True):
+        signature.setdefault(str(source), set()).add((str(target), float(weight)))
+    groups: dict[frozenset, list[str]] = {}
+    for source in sorted(signature):
+        groups.setdefault(frozenset(signature[source]), []).append(source)
+    identical = {members[0]: members for members in groups.values()}
+    dropped = {m for members in identical.values() for m in members[1:]}
+    if not dropped:
+        return net, identical
+    logger.info(
+        "kinase_activity(mlm): %d kinase(s) share their tested substrates with another one "
+        "and are fitted as one (%s).",
+        len(dropped),
+        "; ".join("/".join(m) for m in identical.values() if len(m) > 1),
+    )
+    return net.loc[~net["source"].astype(str).isin(dropped)], identical
+
+
+def _refuse_collinear_kinases(net: pd.DataFrame, *, sites: list[str], min_substrates: int) -> None:
+    """Raise if the joint (MLM) regression cannot separate the kinases.
+
+    Identical substrate sets are merged before this check; what remains is a
+    set that is a combination of others (C = A + B).  decoupler then either
+    fails inside the solver or returns scores of 1e5; neither is a result.
+    """
+    position = {site: i for i, site in enumerate(sites)}
+    scoped = net.loc[net["target"].isin(position)]
+    counts = scoped.groupby("source")["target"].nunique()
+    kinases = sorted(str(k) for k in counts.index[counts >= min_substrates])
+    if len(kinases) < 2:
+        return
+    column = {kinase: j for j, kinase in enumerate(kinases)}
+    design = np.zeros((len(sites), len(kinases) + 1))
+    design[:, -1] = 1.0  # intercept
+    weights = scoped["weight"] if "weight" in scoped.columns else pd.Series(1.0, scoped.index)
+    for source, target, weight in zip(scoped["source"], scoped["target"], weights, strict=True):
+        j = column.get(str(source))
+        if j is not None:
+            design[position[str(target)], j] = float(weight)
+    rank = int(np.linalg.matrix_rank(design))
+    if rank < design.shape[1]:
+        raise RuntimeError(
+            f"kinase_activity(mlm): the substrate sets of the {len(kinases)} kinases are "
+            f"linearly dependent (rank {rank} of {design.shape[1]}): at least one kinase's "
+            "substrates are a combination of other kinases' substrates, so a joint regression "
+            "cannot tell them apart. Options: switch to method='ulm' (recommended), raise "
+            "min_substrates, or use a smaller / higher-confidence network (e.g. "
+            "load_ptm_ks_network(min_curation_confidence='high') or "
+            "fetch_omnipath_ks_network(min_n_sources=3))."
+        )
 
 
 def _substrates_per_kinase(net: pd.DataFrame, *, present: set[str]) -> dict[str, set[str]]:
