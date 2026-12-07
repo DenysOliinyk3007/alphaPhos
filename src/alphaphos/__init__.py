@@ -87,16 +87,13 @@ from alphaphos.stats.diagnostics import calibration_check, p_value_diagnostics
 from alphaphos.stats.diff_exp import (
     DEFAULT_STATS_SETTINGS,
     anova_hits,
+    diff_exp,
     diff_exp_anova,
     diff_exp_limma,
     diff_exp_limma_contrasts,
 )
 from alphaphos.stats.methods import methods_text
-from alphaphos.stats.on_off import (
-    annotate_imputed_provenance,
-    diff_exp_limma_observed_only,
-    on_off_detection,
-)
+from alphaphos.stats.on_off import annotate_imputed_provenance, on_off_detection
 from alphaphos.stats.protein_adjust import adjust_for_protein, diff_exp_protein_adjusted
 
 
@@ -137,9 +134,7 @@ __all__ = [
     "wilson_threshold_sensitivity",
     "batch_correct_combat",
     "DEFAULT_COMBAT_SETTINGS",
-    "diff_exp_limma",
-    "diff_exp_limma_contrasts",
-    "diff_exp_limma_observed_only",
+    "diff_exp",
     "diff_exp_anova",
     "diff_exp_protein_adjusted",
     "adjust_for_protein",
@@ -149,6 +144,9 @@ __all__ = [
     "on_off_detection",
     "annotate_imputed_provenance",
     "anova_hits",
+    # Deprecated in 0.25.2, removed in 0.27.
+    "diff_exp_limma",
+    "diff_exp_limma_contrasts",
     "stats",
     "DEFAULT_STATS_SETTINGS",
     "enrichment",

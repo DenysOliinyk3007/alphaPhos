@@ -74,7 +74,7 @@ def pathway_gsea(
     Parameters
     ----------
     diff_exp_result
-        DataFrame from :func:`alphaphos.diff_exp_limma`, indexed by
+        DataFrame from :func:`alphaphos.diff_exp`, indexed by
         alphaPhos ``Protein|Gene|Site|Mult`` keys. Must carry the
         ranking column (default ``log2fc``); the FDR column is only
         required when ``site_to_gene_agg="top_significant"``.
@@ -166,7 +166,7 @@ def pathway_gsea(
                 "metric (positive = up), which ANOVA does not produce.  "
                 "For direction-agnostic pathway enrichment on ANOVA hits, "
                 "use pathway_enrichment(direction='any').  For signed GSEA, "
-                "re-run per-contrast with diff_exp_limma_contrasts(...) and "
+                "re-run per-contrast with diff_exp(...) and "
                 "pass its per-contrast DataFrames."
             )
         raise ValueError(

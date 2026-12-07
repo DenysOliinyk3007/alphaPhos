@@ -1,7 +1,7 @@
 """A methods paragraph written from the record a test result carries.
 
-Every table returned by :func:`alphaphos.diff_exp_limma`,
-:func:`alphaphos.diff_exp_limma_contrasts`, :func:`alphaphos.diff_exp_anova`
+Every table returned by :func:`alphaphos.diff_exp`,
+:func:`alphaphos.diff_exp`, :func:`alphaphos.diff_exp_anova`
 and :func:`alphaphos.diff_exp_protein_adjusted` records in ``.attrs`` what
 was run: the model terms, how missing values were handled, the blocking, the
 variance prior, how many features were tested.  :func:`methods_text` turns
@@ -150,9 +150,9 @@ def methods_text(
     Parameters
     ----------
     result : pandas.DataFrame or mapping of name -> DataFrame
-        A table from :func:`alphaphos.diff_exp_limma`,
+        A table from :func:`alphaphos.diff_exp`,
         :func:`alphaphos.diff_exp_anova`, or the dict returned by
-        :func:`alphaphos.diff_exp_limma_contrasts` /
+        :func:`alphaphos.diff_exp` /
         :func:`alphaphos.diff_exp_protein_adjusted` (all its contrasts are
         described together; they share one model).
     feature : str

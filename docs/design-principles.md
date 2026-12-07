@@ -82,7 +82,7 @@ The single most important input to any design choice is **how big is the cohort*
 
 **Completeness filter**: strict (`min_valid_n=3` or `min_valid_frac=2/3` per group, `keep_strategy="each"`). Small cohorts don't survive loose filtering; the DE model needs full observation to be meaningful.
 
-**DE**: `ap.diff_exp_limma_observed_only(imputer=None)`. Features present in only one group go to the on/off table; features in both groups get a moderated t-test on the observed values. **Do not impute at n < 30 before DE** — the imputer will fill missing cells with shift-normal draws that look like real down-regulation to limma, inflating false positives. This is the single most common mistake at this scale.
+**DE**: `ap.on_off_detection` plus `ap.diff_exp` on the measured values, no imputation. Features present in only one group go to the on/off table; features in both groups get a moderated t-test on the observed values. **Do not impute at n < 30 before DE** — the imputer will fill missing cells with shift-normal draws that look like real down-regulation to limma, inflating false positives. This is the single most common mistake at this scale.
 
 Empirical validation: EGF benchmark (n=6, 2 conditions × 3 reps). See `scratchpad/egf_precursor_informed_imputation.py` for the head-to-head — PIMMS-DAE at n=6 achieves MAE = 0.55, but the DE conclusions are noisier than the observed-only pipeline's.
 
@@ -160,13 +160,13 @@ These principles apply at every cohort size:
 
 ### 3.1 DE on observed values is the default
 
-Every alphaPhos DE call has an `imputer` argument. **The default (`imputer='hybrid'`) is optimistic; the recommendation (`imputer=None`) is honest.**
+`ap.diff_exp` tests every feature on the samples in which it was measured (`missing="observed"`, the default). **Do not impute before the test**: it is optimistic; the test on the measured values is honest.
 
 Imputation-then-DE is the classical Perseus workflow. It has a well-known failure mode: the imputer fills MNAR cells with shift-normal draws, which look like real down-regulation to limma. Features present in only one group get systematically mis-called as "significantly down in the other group" — inflating false positives on the down side. The magnitude of this artifact scales with the fraction of features that are "one-group-only detected", which is exactly the fraction that becomes non-trivial at cohort scales where imputation is *most tempting* (n ≥ 50).
 
-`ap.diff_exp_limma_observed_only` splits the problem:
-1. Features observed in both groups → moderated t-test (limma, no imputation)
-2. Features present in only one group → on/off table with `call in {on_in_treatment, on_in_control, both, absent}`
+Two calls split the problem:
+1. Features observed in both groups → moderated t-test (`ap.diff_exp`, no imputation; features seen in one group only get `NaN` p-values)
+2. Features present in only one group → on/off table (`ap.on_off_detection`) with `call in {on_in_treatment, on_in_control, both, absent}`
 
 Both tables get reported. Total hits from a paper using this pipeline are the union — but the reader can see which came from a real fold-change and which came from a presence/absence pattern.
 

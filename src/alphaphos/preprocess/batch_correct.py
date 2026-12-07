@@ -4,13 +4,13 @@ Sits between imputation and differential testing: reads the canonical
 log2 layer (must be complete -- no NaN, no all-NaN sites), removes known
 batch effects, writes the corrected values back to the same layer. The
 pre-correction values are copied to ``layers["intensity_log2_precombat"]``
-by default so ``diff_exp_limma`` can test the raw data with a batch
+by default so ``diff_exp`` can test the raw data with a batch
 covariate (the statistically preferred path).
 
 The routine stamps ``adata.uns["alphaphos"]["batch_correction"]`` with the
-method + parameters used. ``diff_exp_limma`` reads that stamp and refuses
+method + parameters used. ``diff_exp`` reads that stamp and refuses
 to run when the same batch column is also passed as a covariate -- see
-:func:`alphaphos.stats.diff_exp.diff_exp_limma`.
+:func:`alphaphos.stats.diff_exp.diff_exp`.
 
 Community convention (Nekrutenko/Smyth, and how most limma tutorials
 describe it):
@@ -116,7 +116,7 @@ def batch_correct_combat(
     keep_precombat : bool, default True
         If True, copy the pre-correction values to
         ``layers["intensity_log2_precombat"]`` (regardless of ``layer=``)
-        so downstream ``diff_exp_limma`` can run on the raw data with a
+        so downstream ``diff_exp`` can run on the raw data with a
         batch covariate. Cost: ~one extra layer's memory footprint.
     advanced : dict, optional
         Overrides for :data:`DEFAULT_COMBAT_SETTINGS`:

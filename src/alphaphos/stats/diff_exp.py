@@ -1,18 +1,22 @@
 """Differential testing entry points.
 
-* :func:`diff_exp_limma` -- two-group moderated t-test on the inmoose limma
-  port (``lmFit -> contrasts_fit -> eBayes -> topTable``).
-* :func:`diff_exp_limma_contrasts` -- several named contrasts on ONE joint
-  fit, moderated with alphaPhos's clean-room Smyth 2004 stack
-  (:mod:`alphaphos.stats.linear_model`); ``joint=False`` loops
-  :func:`diff_exp_limma` instead.
-* :func:`diff_exp_anova` -- moderated F-test across all levels (same stack).
+* :func:`diff_exp` -- moderated t-tests for one or several contrasts
+  ``(treatment, control)``.  One contrast returns one table; a list or dict
+  of contrasts returns ``{name: table}``.
+* :func:`diff_exp_anova` -- moderated F-test across all levels.
 * :func:`anova_hits` -- split an F-test table into ORA hits / background.
+* :func:`diff_exp_limma` / :func:`diff_exp_limma_contrasts` -- old names,
+  deprecated in 0.25.2 and removed in 0.27.  They call :func:`diff_exp`.
 
-The clean-room stack reproduces inmoose's moderated t, prior and F to ~1e-13
-(``tests/unit/test_stats_moderated.py``); its F p-value follows limma
-(``pf(F, rank, df_prior + df_residual)``) where inmoose 0.9.1 reports the
-chi-square limit (``df2 = inf``), which is anti-conservative.
+Everything runs on alphaPhos's own implementation of limma's moderated
+statistics (Smyth 2004; :mod:`alphaphos.stats.linear_model` for complete
+matrices, :mod:`alphaphos.stats.linear_model_observed` for missing values).
+No optional dependency is needed.  On complete matrices the moderated t,
+p-values, prior and ``B`` agree with inmoose's limma port to ~1e-9
+(``tests/unit/test_stats_moderated.py``,
+``docs/benchmark/inmoose_parity_egf.py``).  The F p-value follows limma
+(``pf(F, rank, df_prior + df_residual)``); inmoose 0.9.1 reports the
+chi-square limit there (``df2 = inf``), which is anti-conservative.
 
 Missing values
 --------------
@@ -24,8 +28,7 @@ comes back as ``NaN`` -- nothing is imputed
 Values of a condition level in which a feature was seen fewer than
 ``min_obs_per_group`` times are set aside.  Such tables carry
 ``df_residual``, ``n_observed_treatment`` and ``n_observed_control`` and no
-``B``.  ``missing="raise"`` restores the old refusal.  Complete matrices take
-the same code path as before and give the same numbers.
+``B``.  ``missing="raise"`` refuses a matrix with ``NaN``.
 
 Repeated measures
 -----------------
@@ -37,16 +40,18 @@ diseased vs healthy donors with several samples per donor; ``"fixed"`` is not
 estimable there, and leaving the block out counts the samples of one donor as
 independent replicates.
 
-Result columns (two-group / per-contrast tables):
+Result columns (per-contrast tables):
 
 * ``log2fc``   -- ``mean(treatment) - mean(control)`` on the input layer's scale.
-* ``se``       -- standard error of ``log2fc``.
+* ``se``       -- moderated standard error of ``log2fc`` (``log2fc / t_stat``).
 * ``t_stat``   -- moderated t-statistic.
 * ``p_value``  -- p-value from the moderated t-test.
 * ``fdr``      -- Benjamini-Hochberg adjusted p-value across all sites.
-* ``B``        -- log-odds of differential expression (limma's ``B``;
-  complete matrices on the inmoose backend only).
-* ``ave_expr`` -- mean of the observed values across all samples used.
+* ``B``        -- log-odds that the site changes (limma's ``B``); complete
+  matrices only.
+* ``ave_expr`` -- mean of the values across the samples in the fit.
+* ``df_moderated``, ``prior_variance`` -- moderated df and the site's
+  empirical-Bayes prior variance.
 
 The returned DataFrame is indexed by ``adata.var_names`` (input order
 preserved).  ``.attrs`` carries a ``contrast_direction`` note stating
@@ -55,9 +60,8 @@ the sign convention.
 
 from __future__ import annotations
 
-import importlib.util
 import logging
-import numbers
+import warnings
 from typing import TYPE_CHECKING
 
 import numpy as np
@@ -73,32 +77,11 @@ from alphaphos.constants import (
     UNS_BATCH_CORRECTION,
     UNS_IMPUTATION,
 )
-from alphaphos.stats.design import covariate_is_continuous, sanitize_and_map_levels
 
 if TYPE_CHECKING:
     import anndata as ad
 
 logger = logging.getLogger(__name__)
-
-
-# patsy + inmoose are gated behind the [stats] extra AND imported lazily
-# (inmoose alone costs ~0.4 s at import).  Everything in this module imports
-# cleanly without them; the inmoose-backed entry points call
-# _require_stats_deps() first so users get an install hint, not a traceback.
-
-
-def _require_stats_deps(caller: str) -> None:
-    try:
-        import patsy  # noqa: F401  # type: ignore[import-not-found]
-        from inmoose import limma  # noqa: F401  # type: ignore[import-not-found]
-    except ImportError as exc:  # pragma: no cover
-        raise ImportError(
-            f"{caller} requires inmoose and patsy. Install with `pip install alphaPhos[stats]`."
-        ) from exc
-
-
-# Import-free availability flag (find_spec only); tests use it for skipif.
-_HAS_STATS_DEPS = all(importlib.util.find_spec(m) is not None for m in ("inmoose", "patsy"))
 
 
 DEFAULT_STATS_SETTINGS: dict = {
@@ -107,25 +90,344 @@ DEFAULT_STATS_SETTINGS: dict = {
     # 0.33 -> 0.16 from the lowest to the highest quintile), so the constant
     # prior is misspecified; on by default since 0.24.
     "trend": True,
-    # Phipson 2016 robust prior: NOT available -- inmoose 0.9.1 raises
-    # NotImplementedError inside squeezeVar and the clean-room stack does not
-    # implement it.  Kept so that robust=True fails fast with a clear message.
+    # Phipson 2016 robust prior: not implemented.  Kept so that robust=True
+    # fails fast with a clear message.
     "robust": False,
-    "winsor_tail_p": (0.05, 0.1),
 }
 
-# advanced keys the clean-room (joint / ANOVA) path understands.
-_JOINT_PATH_KEYS = frozenset({"trend"})
+# The version in which the deprecated names stop working.
+_ALIAS_REMOVAL_VERSION = "0.27"
 
-INMOOSE_TOPTABLE_COLS = {
-    "log2FoldChange": "log2fc",
-    "lfcSE": "se",
-    "stat": "t_stat",
-    "pvalue": "p_value",
-    "adj_pvalue": "fdr",
-    "AveExpr": "ave_expr",
-    "B": "B",
-}
+
+def diff_exp(
+    adata: ad.AnnData,
+    *,
+    condition_column: str,
+    contrasts: tuple[str, str] | list[tuple[str, str]] | dict[str, tuple[str, str]],
+    covariates: list[str] | None = None,
+    block_column: str | None = None,
+    block_model: str = "fixed",
+    block_correlation: float | None = None,
+    layer: str | None = LAYER_INTENSITY_LOG2,
+    joint: bool = True,
+    missing: str = "observed",
+    min_obs_per_group: int = 2,
+    advanced: dict | None = None,
+) -> pd.DataFrame | dict[str, pd.DataFrame]:
+    """Moderated t-tests (limma) for one or several contrasts.
+
+    Parameters
+    ----------
+    adata : AnnData
+        Shape ``(n_samples, n_sites)``.  Values must be log-scale; ``NaN``
+        marks a missing value (see ``missing``).
+    condition_column : str
+        Column in ``adata.obs`` that holds the group label.
+    contrasts : (treatment, control), list of them, or {name: (treatment, control)}
+        What to compare.  ``log2fc = mean(treatment) - mean(control)``;
+        positive means higher in ``treatment``.
+
+        - One tuple ``("EGF", "ctrl")`` returns one DataFrame.
+        - A list of tuples returns ``{"EGF_vs_ctrl": DataFrame, ...}``.
+        - A dict ``{name: (treatment, control)}`` returns ``{name: DataFrame}``.
+    covariates : list of str, optional
+        Further ``adata.obs`` columns as additive fixed effects (batch, run,
+        plate): ``~ 0 + condition + covariate_1 + ...``.  Text columns are
+        dummy-coded; float columns enter as one numeric column.
+    block_column : str, optional
+        Block factor (patient, donor, animal); see ``block_model``.
+    block_model : {"fixed", "random"}
+        - ``"fixed"`` (default): one coefficient per block level.  Right for
+          paired designs, where every block holds all compared conditions
+          (before/after in the same patient).  A contrast between conditions
+          that never share a block is not estimable; the design is then
+          rank-deficient and raises.
+        - ``"random"``: the block is a random effect.  The within-block
+          correlation is estimated across features by REML (limma's
+          ``duplicateCorrelation``) and the fit is generalised least squares
+          at that correlation.  Required when the condition varies between
+          blocks (diseased vs healthy donors, several samples per donor).
+          ``.attrs["block_correlation"]`` records the estimate.
+    block_correlation : float, optional
+        Use this within-block correlation instead of estimating it (as the
+        ``correlation`` argument of limma's ``lmFit``).  For
+        ``block_model="random"`` only.
+    layer : str, optional
+        Which ``adata.layers`` slot to test.  Default ``"intensity_log2"``;
+        ``None`` tests ``adata.X``.
+    joint : bool
+        - ``True`` (default): ONE linear model on all samples, with every
+          level of ``condition_column``; each contrast is tested on that fit.
+          Samples of levels outside a contrast still inform the residual
+          variance, which is what limma recommends and gives more power with
+          small groups.
+        - ``False``: each contrast is fitted on the samples of its own two
+          levels only.  This is what :func:`diff_exp_limma` did.  Use it
+          when the levels differ clearly in their variance (e.g. one level is
+          a much noisier cell line), so that pooling would be wrong.
+    missing : {"observed", "raise"}
+        What to do when the tested matrix has ``NaN``.  ``"observed"``
+        (default) fits every site on the samples in which it was observed --
+        no imputation; a site whose compared levels are not both observed
+        often enough gets ``NaN`` statistics (see
+        :func:`alphaphos.on_off_detection` for those).  ``"raise"`` refuses
+        the matrix.  A complete matrix is unaffected.
+    min_obs_per_group : int
+        Only with missing values: a contrast is tested for a site when the
+        site was observed at least this many times in BOTH of its levels;
+        the variance is pooled over all levels in which the site passes.
+        Default 2; 1 is limma's behaviour.
+    advanced : dict, optional
+        Overrides for ``DEFAULT_STATS_SETTINGS``:
+
+        - ``trend`` (bool, default True): limma-trend -- the prior variance
+          follows a natural cubic spline in average log-intensity (Law 2014).
+          ``False`` uses the constant prior of Smyth 2004.
+        - ``robust`` (bool): the Phipson 2016 robust prior.  Not implemented;
+          ``True`` raises ``NotImplementedError``.
+
+    Returns
+    -------
+    pandas.DataFrame or dict[str, pandas.DataFrame]
+        One row per site, indexed by ``adata.var_names`` (input order
+        preserved).  Columns on a complete matrix::
+
+            log2fc  se  t_stat  p_value  fdr  B  ave_expr  df_moderated  prior_variance
+
+        With missing values or ``block_model="random"`` there is no ``B``;
+        instead ``df_residual``, ``n_observed_treatment`` and
+        ``n_observed_control`` are added, and sites that cannot be tested
+        are ``NaN``.  ``.attrs`` records the contrast
+        (``contrast_direction``, ``treatment``, ``control``), the prior
+        (``prior_df``, ``trend``) and what was run (``engine``,
+        ``group_sizes``, ``joint`` ...); :func:`alphaphos.methods_text`
+        writes a methods paragraph from it.
+
+    Raises
+    ------
+    ValueError
+        Bad levels, duplicate var names, non-log data, unknown ``advanced``
+        keys, ``NaN`` with ``missing="raise"``, a rank-deficient design.
+    KeyError
+        If ``condition_column`` / ``covariates`` / ``block_column`` /
+        ``layer`` are absent.
+
+    Examples
+    --------
+    >>> res = ap.diff_exp(adata, condition_column="treatment", contrasts=("EGF", "ctrl"))
+    >>> tables = ap.diff_exp(
+    ...     adata, condition_column="dose", contrasts=[("10nM", "0nM"), ("100nM", "0nM")]
+    ... )
+    >>> tables["10nM_vs_0nM"]
+    """
+    from alphaphos.stats._observed import check_block_args, check_missing_args
+
+    check_missing_args(missing, min_obs_per_group)
+    check_block_args(block_column, block_model, block_correlation)
+    pairs, single = _normalise_contrasts(contrasts)
+    settings = _resolve_stats_settings(advanced)
+    _validate_frame(adata, condition_column=condition_column, covariates=covariates, layer=layer)
+    if block_column is not None and block_column not in adata.obs.columns:
+        raise KeyError(f"block_column {block_column!r} not in adata.obs")
+    _validate_contrast_levels(adata, condition_column, pairs)
+    _refuse_double_batch_correction(adata, covariates=covariates, layer=layer)
+
+    options = {
+        "condition_column": condition_column,
+        "covariates": covariates,
+        "block_column": block_column,
+        "block_model": block_model,
+        "block_correlation": block_correlation,
+        "layer": layer,
+        "trend": settings["trend"],
+        "missing": missing,
+        "min_obs_per_group": min_obs_per_group,
+    }
+    if joint:
+        tables = _test_contrasts(adata, pairs, **options)
+    else:
+        labels = adata.obs[condition_column].astype(str)
+        tables = {}
+        for name, (trt, ctrl) in pairs.items():
+            in_pair = labels.isin([trt, ctrl]).to_numpy()
+            tables.update(
+                _test_contrasts(
+                    adata[in_pair, :], {name: (trt, ctrl)}, reference_level=ctrl, **options
+                )
+            )
+    for table in tables.values():
+        table.attrs["joint"] = bool(joint)
+    return next(iter(tables.values())) if single else tables
+
+
+def _normalise_contrasts(
+    contrasts: tuple | list | dict,
+) -> tuple[dict[str, tuple[str, str]], bool]:
+    """``({name: (treatment, control)}, single)``; levels as strings.
+
+    ``single`` is True when one bare ``(treatment, control)`` tuple was given.
+    """
+
+    def pair_of(name: str, value) -> tuple[str, str]:
+        if not isinstance(value, (tuple, list)) or len(value) != 2:
+            raise ValueError(
+                f"contrasts[{name!r}] must be a (treatment, control) tuple; got {value!r}"
+            )
+        return str(value[0]), str(value[1])
+
+    if isinstance(contrasts, tuple) and len(contrasts) == 2:
+        if not any(isinstance(x, (tuple, list)) for x in contrasts):
+            trt, ctrl = pair_of("contrast", contrasts)
+            return {f"{trt}_vs_{ctrl}": (trt, ctrl)}, True
+    if isinstance(contrasts, dict):
+        pairs = {str(name): pair_of(str(name), value) for name, value in contrasts.items()}
+    elif isinstance(contrasts, (list, tuple)):
+        pairs = {}
+        for value in contrasts:
+            trt, ctrl = pair_of(str(value), value)
+            name = f"{trt}_vs_{ctrl}"
+            if name in pairs:
+                raise ValueError(f"contrast {name!r} is listed twice")
+            pairs[name] = (trt, ctrl)
+    else:
+        raise ValueError(
+            "contrasts must be a (treatment, control) tuple, a list of them or a dict "
+            f"{{name: (treatment, control)}}; got {type(contrasts).__name__}"
+        )
+    if not pairs:
+        raise ValueError("contrasts must be non-empty")
+    return pairs, False
+
+
+def _validate_contrast_levels(
+    adata: ad.AnnData, condition_column: str, pairs: dict[str, tuple[str, str]]
+) -> None:
+    levels_present = set(adata.obs[condition_column].astype(str).unique())
+    for name, (trt, ctrl) in pairs.items():
+        for role, level in (("treatment", trt), ("control", ctrl)):
+            if level not in levels_present:
+                raise ValueError(
+                    f"contrasts[{name!r}]: {role}={level!r} not in "
+                    f"adata.obs[{condition_column!r}]. Available: {sorted(levels_present)}"
+                )
+        if trt == ctrl:
+            raise ValueError(
+                f"contrasts[{name!r}] compares level {trt!r} with itself; treatment and "
+                "control must be different levels."
+            )
+
+
+def _test_contrasts(
+    adata: ad.AnnData,
+    pairs: dict[str, tuple[str, str]],
+    *,
+    condition_column: str,
+    covariates: list[str] | None,
+    block_column: str | None,
+    block_model: str,
+    block_correlation: float | None,
+    layer: str | None,
+    trend: bool,
+    missing: str,
+    min_obs_per_group: int,
+    reference_level: str | None = None,
+) -> dict[str, pd.DataFrame]:
+    """Fit one linear model on ``adata`` and test every contrast in ``pairs`` on it."""
+    from alphaphos.stats.design import design_matrix
+
+    levels_used = sorted({lv for pair in pairs.values() for lv in pair})
+    _warn_on_small_groups(adata, condition_column, levels_used)
+
+    X = _get_matrix(adata, layer=layer)
+    has_missing = _has_missing(X, layer=layer, missing=missing)
+    _validate_log_scale(X, layer=layer)
+
+    random_block = block_column is not None and block_model == "random"
+    dm = design_matrix(
+        adata,
+        condition_column=condition_column,
+        reference_level=reference_level,
+        covariates=covariates,
+        block_column=None if random_block else block_column,
+    )
+    C = _pairwise_contrast_matrix(dm, condition_column, pairs)
+
+    stamp = {
+        "analysis": "moderated_t",
+        "adata": adata,
+        "imputation": _imputed_input(adata, layer, caller="diff_exp"),
+        "condition_column": condition_column,
+        "levels": list(dm.condition_levels),
+        "covariates": covariates,
+        "block_column": block_column,
+        "block_model": block_model,
+        "layer": layer,
+        "trend": trend,
+    }
+    # A single feature leaves nothing to estimate a variance prior from; the
+    # observed-value path handles that case (no moderation).
+    if has_missing or random_block or adata.n_vars < 2:
+        from alphaphos.stats._observed import check_group_sizes, contrast_tables, run_observed
+
+        labels = adata.obs[condition_column].astype(str).to_numpy()
+        check_group_sizes(labels, levels_used, min_obs_per_group)
+        run = run_observed(
+            X,
+            dm,
+            labels,
+            C,
+            list(pairs),
+            trend=trend,
+            min_obs_per_group=min_obs_per_group,
+            block=_block_labels(adata, block_column) if random_block else None,
+            block_correlation=block_correlation,
+        )
+        tables = contrast_tables(run, adata.var_names, pairs, condition_column=condition_column)
+        for table in tables.values():
+            _stamp(table, engine="observed", **stamp)
+        return tables
+
+    from alphaphos.stats.linear_model import contrasts_fit, fit_prior, lm_fit, moderated_t_test
+
+    fit = lm_fit(X, dm.frame.to_numpy(), coefficient_labels=dm.coefficient_labels)
+    # The EB prior is fitted once (constant or intensity trend) and used for every contrast.
+    prior = fit_prior(fit, trend=trend)
+    cf = contrasts_fit(fit, C, contrast_labels=list(pairs))
+    raw = moderated_t_test(cf, var_names=list(adata.var_names), prior=prior)
+
+    ave_expr = X.mean(axis=0)
+    tables = {}
+    for name, table in raw.items():
+        trt, ctrl = pairs[name]
+        table = table.rename(columns={"estimate": "log2fc"})
+        table.insert(table.columns.get_loc("B") + 1, "ave_expr", ave_expr)
+        table.attrs["contrast_name"] = name
+        table.attrs["contrast_string"] = f"{condition_column}[{trt}]-{condition_column}[{ctrl}]"
+        table.attrs["contrast_direction"] = (
+            f"log2fc = mean({trt}) - mean({ctrl}); positive = up in {trt!r}"
+        )
+        table.attrs["treatment"] = trt
+        table.attrs["control"] = ctrl
+        table.attrs["prior_df"] = prior.prior_df
+        table.attrs["trend"] = prior.trend
+        tables[name] = _stamp(table, engine="complete", **stamp)
+    logger.info(
+        "diff_exp: %d contrast(s) on %d samples x %d sites (design %s)",
+        len(pairs),
+        adata.n_obs,
+        adata.n_vars,
+        dm.frame.shape,
+    )
+    return tables
+
+
+def _deprecated(old: str, new: str) -> None:
+    warnings.warn(
+        f"{old} is deprecated since alphaPhos 0.25.2 and will be removed in "
+        f"{_ALIAS_REMOVAL_VERSION}; use {new}.",
+        DeprecationWarning,
+        stacklevel=3,
+    )
 
 
 def diff_exp_limma(
@@ -139,173 +441,73 @@ def diff_exp_limma(
     missing: str = "observed",
     min_obs_per_group: int = 2,
 ) -> pd.DataFrame:
-    """Run a two-group moderated t-test on ``adata``.
+    """Deprecated: use ``diff_exp(adata, contrasts=comparison, joint=False)``.
 
-    Parameters
-    ----------
-    adata : AnnData
-        Shape ``(n_samples, n_sites)``. Values must be log-scale; ``NaN``
-        marks a missing value (see ``missing``).
-    condition_column : str
-        Column in ``adata.obs`` that holds the group label.
-    comparison : (treatment, control)
-        Two levels present in ``adata.obs[condition_column]``. Log2FC is
-        computed as ``mean(treatment) - mean(control)``; positive =
-        higher in ``treatment``.
-    covariates : list[str], optional
-        Additional ``adata.obs`` columns to include in the design matrix
-        (``~ 0 + condition + covariate_1 + ...``). Use for batch / run /
-        plate adjustment. Categorical covariates are dummy-coded by patsy.
-    layer : str, optional
-        Which ``adata.layers`` slot to test. Default ``"intensity_log2"``;
-        pass ``None`` to test ``adata.X`` directly.
-    advanced : dict, optional
-        Overrides for ``DEFAULT_STATS_SETTINGS``:
+    Tests one ``(treatment, control)`` pair on the samples of those two levels,
+    as before.  Removed in 0.27.
 
-        - ``trend`` (bool, default True): limma-trend -- the prior variance
-          follows a natural cubic spline in average log-intensity (Law 2014).
-          Set False for the constant prior of Smyth 2004.
-        - ``robust`` (bool): Phipson-2016 robust EB estimator.  **Not
-          available** (inmoose 0.9.1 does not implement it); ``True`` raises
-          ``NotImplementedError``.
-        - ``winsor_tail_p`` ((float, float)): passed to ``eBayes``; only
-          meaningful with ``robust``.
-    missing : {"observed", "raise"}
-        What to do when the tested matrix has ``NaN``.  ``"observed"``
-        (default) fits every site on the samples in which it was observed --
-        no imputation; a site whose compared groups are not both observed
-        often enough gets ``NaN`` statistics (see
-        :func:`alphaphos.on_off_detection` for those).  ``"raise"`` refuses
-        the matrix, as before 0.25.1.  A complete matrix is unaffected.
-    min_obs_per_group : int
-        Only with missing values: a site is tested when it was observed at
-        least this many times in BOTH groups.  Default 2 (each group
-        contributes to the variance); 1 is limma's behaviour.
-
-    Returns
-    -------
-    pandas.DataFrame
-        One row per site, indexed by ``adata.var_names`` (input order
-        preserved). See module docstring for column semantics.
-        ``result.attrs["contrast_direction"]`` names the convention.  With
-        missing values the table has ``log2fc, se, t_stat, p_value, fdr,
-        df_moderated, prior_variance, ave_expr, df_residual,
-        n_observed_treatment, n_observed_control`` (no ``B``), and ``fdr`` is
-        Benjamini-Hochberg over the tested sites.
-
-    Raises
-    ------
-    ImportError
-        If the matrix is complete and ``inmoose`` is not installed. Install
-        with ``pip install alphaPhos[stats]``.
-    ValueError
-        If input validation fails (bad levels, duplicate var names, non-log
-        data, unknown ``advanced`` keys, NaN with ``missing="raise"``).
-    KeyError
-        If ``condition_column`` / ``covariates`` / ``layer`` are absent.
+    Since 0.25.2 the test runs on alphaPhos's own engine instead of inmoose:
+    the statistics are the same, the table gains ``df_moderated`` and
+    ``prior_variance``, and ``se`` is now the standard error of ``log2fc``
+    (inmoose's ``lfcSE`` that it used to report is the unscaled standard
+    deviation, ``sqrt(1/n_treatment + 1/n_control)``).
     """
-    from alphaphos.stats._observed import check_missing_args
-
-    check_missing_args(missing, min_obs_per_group)
-    settings = _resolve_stats_settings(advanced)
-
-    # Levels are compared as strings throughout (obs columns are often
-    # categorical / integer-coded); the user's original values are kept for
-    # the result attrs.
-    treatment, control = str(comparison[0]), str(comparison[1])
-    _validate_inputs(
+    _deprecated(
+        "diff_exp_limma", "diff_exp(adata, condition_column=..., contrasts=comparison, joint=False)"
+    )
+    if not isinstance(comparison, (tuple, list)) or len(comparison) != 2:
+        raise ValueError(f"comparison must be a (treatment, control) tuple; got {comparison!r}")
+    return diff_exp(
         adata,
         condition_column=condition_column,
-        treatment=treatment,
-        control=control,
+        contrasts=(comparison[0], comparison[1]),
         covariates=covariates,
         layer=layer,
+        joint=False,
+        missing=missing,
+        min_obs_per_group=min_obs_per_group,
+        advanced=advanced,
     )
-    _refuse_double_batch_correction(adata, covariates=covariates, layer=layer)
 
-    sample_mask = adata.obs[condition_column].astype(str).isin([treatment, control]).to_numpy()
-    sub = adata[sample_mask, :]
 
-    _warn_on_small_groups(sub, condition_column, [treatment, control])
+def diff_exp_limma_contrasts(
+    adata: ad.AnnData,
+    *,
+    condition_column: str,
+    contrasts: list[tuple[str, str]] | dict[str, tuple[str, str]],
+    covariates: list[str] | None = None,
+    block_column: str | None = None,
+    layer: str | None = LAYER_INTENSITY_LOG2,
+    joint: bool = True,
+    advanced: dict | None = None,
+    block_model: str = "fixed",
+    missing: str = "observed",
+    min_obs_per_group: int = 2,
+    block_correlation: float | None = None,
+) -> dict[str, pd.DataFrame]:
+    """Deprecated: use :func:`diff_exp` with a list or dict of contrasts.
 
-    X = _get_matrix(sub, layer=layer)
-    has_missing = _has_missing(X, layer=layer, missing=missing)
-    _validate_log_scale(X, layer=layer)
-    contrast_string_display = f"{condition_column}[{treatment}]-{condition_column}[{control}]"
-    stamp = {
-        "analysis": "moderated_t",
-        "adata": sub,
-        "condition_column": condition_column,
-        "levels": [treatment, control],
-        "covariates": covariates,
-        "block_column": None,
-        "block_model": None,
-        "layer": layer,
-        "trend": settings["trend"],
-        "imputation": _imputed_input(sub, layer, caller="diff_exp_limma"),
-    }
-    # A single feature leaves nothing to estimate a variance prior from; the
-    # observed-value path handles that case (no moderation), inmoose does not.
-    if has_missing or sub.n_vars < 2:
-        return _stamp(
-            _two_group_observed(
-                sub,
-                X,
-                condition_column=condition_column,
-                treatment=treatment,
-                control=control,
-                covariates=covariates,
-                trend=settings["trend"],
-                min_obs_per_group=min_obs_per_group,
-            ),
-            engine="observed",
-            **stamp,
-        )
-
-    _require_stats_deps("diff_exp_limma")
-    design, level_names = _build_design(
-        sub,
+    Same arguments as :func:`diff_exp`; always returns ``{name: table}``.
+    Removed in 0.27.
+    """
+    _deprecated("diff_exp_limma_contrasts", "diff_exp(adata, condition_column=..., contrasts=...)")
+    result = diff_exp(
+        adata,
         condition_column=condition_column,
-        treatment=treatment,
-        control=control,
+        contrasts=contrasts,
         covariates=covariates,
+        block_column=block_column,
+        block_model=block_model,
+        block_correlation=block_correlation,
+        layer=layer,
+        joint=joint,
+        missing=missing,
+        min_obs_per_group=min_obs_per_group,
+        advanced=advanced,
     )
-
-    # Internal contrast string uses the sanitized levels (they must be valid
-    # Python identifiers because inmoose.makeContrasts evals the string).
-    contrast_string_internal = f"{level_names['treatment']}-{level_names['control']}"
-    # contrast_string_display (above) preserves the original labels for
-    # display / provenance in result.attrs.
-    logger.info(
-        "diff_exp_limma: contrast=%s | n_sites=%d | design=%s",
-        contrast_string_display,
-        sub.n_vars,
-        design.shape,
-    )
-
-    from inmoose import limma  # lazy: [stats] extra, checked above
-
-    fit = limma.lmFit(X.T, design)
-    contrast_mat = limma.makeContrasts(
-        [contrast_string_internal], levels=list(fit.coefficients.columns)
-    )
-    fit2 = limma.contrasts_fit(fit, contrast_mat)
-    fit2 = _safe_ebayes(fit2, settings)
-
-    contrast_name = fit2.coefficients.columns[0]
-    tt = pd.DataFrame(limma.topTable(fit2, coef=contrast_name, number=np.inf)).sort_index()
-    tt.index = sub.var_names
-
-    return _stamp(
-        _finalize_result(
-            tt,
-            treatment=treatment,
-            control=control,
-            contrast_string=contrast_string_display,
-        ),
-        engine="inmoose",
-        **stamp,
-    )
+    if isinstance(result, pd.DataFrame):
+        return {result.attrs["contrast_name"]: result}
+    return result
 
 
 def _stamp(
@@ -326,9 +528,10 @@ def _stamp(
     """Record what was run in ``result.attrs``, the same keys on every path.
 
     :func:`alphaphos.stats.methods_text` writes its paragraph from these.
-    ``engine`` is ``"observed"`` (per-feature fit on measured values),
-    ``"complete"`` (alphaPhos linear model on a complete matrix) or
-    ``"inmoose"`` (two-group test through inmoose's limma port).
+    ``engine`` is ``"observed"`` (per-feature fit on measured values) or
+    ``"complete"`` (one linear model for all features of a complete matrix).
+    Tables written before 0.25.2 may carry ``"inmoose"`` (two-group test
+    through inmoose's limma port).
     ``imputation`` is what :func:`_imputed_input` found in the tested matrix.
     """
     from alphaphos._version import __version__
@@ -422,7 +625,7 @@ def _refuse_double_batch_correction(
         f"already been ComBat-corrected on batch column "
         f"{prior_batch_col!r} (see adata.uns[{UNS_ALPHAPHOS!r}]"
         f"[{UNS_BATCH_CORRECTION!r}]), and you passed "
-        f"covariates=[{prior_batch_col!r}] to diff_exp_limma. Subtracting "
+        f"covariates=[{prior_batch_col!r}] to the differential test. Subtracting "
         "the same batch effect twice (once from the data, once in the "
         "linear model) gives anti-conservative p-values.\n\n"
         "Community convention: use ComBat for visualisation only, and "
@@ -430,10 +633,10 @@ def _refuse_double_batch_correction(
         "Fix -- pick ONE of:\n"
         f"  A) Statistically preferred: test the pre-correction layer\n"
         f"     with the batch covariate:\n"
-        f"        diff_exp_limma(..., covariates=[{prior_batch_col!r}], "
+        f"        diff_exp(..., covariates=[{prior_batch_col!r}], "
         f"layer={LAYER_INTENSITY_LOG2_PRECOMBAT!r})\n"
         f"  B) Test the ComBat-corrected layer WITHOUT the batch covariate:\n"
-        f"        diff_exp_limma(..., covariates=None)  # (or drop "
+        f"        diff_exp(..., covariates=None)  # (or drop "
         f"{prior_batch_col!r} from covariates)"
     )
 
@@ -443,6 +646,17 @@ def _resolve_stats_settings(advanced: dict | None) -> dict:
     out = dict(DEFAULT_STATS_SETTINGS)
     if not advanced:
         return out
+    advanced = dict(advanced)
+    if "winsor_tail_p" in advanced:
+        # Only ever passed on to inmoose's eBayes, where it acts on the robust
+        # prior alone, and that prior was never available.
+        warnings.warn(
+            "advanced['winsor_tail_p'] has no effect and is ignored since alphaPhos 0.25.2 "
+            "(it only applied to the robust prior, which is not implemented); leave it out.",
+            DeprecationWarning,
+            stacklevel=4,
+        )
+        advanced.pop("winsor_tail_p")
     unknown = set(advanced) - set(DEFAULT_STATS_SETTINGS)
     if unknown:
         raise ValueError(
@@ -452,20 +666,10 @@ def _resolve_stats_settings(advanced: dict | None) -> dict:
     for key in ("trend", "robust"):
         if not isinstance(out[key], bool):
             raise ValueError(f"{key} must be bool, got {type(out[key]).__name__}")
-    wt = out["winsor_tail_p"]
-    if (
-        not isinstance(wt, (tuple, list))
-        or len(wt) != 2
-        or not all(isinstance(x, numbers.Real) and not isinstance(x, bool) for x in wt)
-        or not all(0 <= float(x) < 0.5 for x in wt)
-    ):
-        raise ValueError(f"winsor_tail_p must be a pair of floats in [0, 0.5), got {wt!r}")
-    out["winsor_tail_p"] = (float(wt[0]), float(wt[1]))
     if out["robust"]:
         raise NotImplementedError(
-            "advanced={'robust': True}: the Phipson 2016 robust prior is not available -- "
-            "inmoose 0.9.1 raises inside squeezeVar and alphaPhos's clean-room stack does "
-            "not implement it. Use the default (trend=True) or trend=False."
+            "advanced={'robust': True}: the Phipson 2016 robust prior is not implemented. "
+            "Use the default (trend=True) or trend=False."
         )
     return out
 
@@ -507,31 +711,6 @@ def _validate_frame(
         )
 
 
-def _validate_inputs(
-    adata: ad.AnnData,
-    *,
-    condition_column: str,
-    treatment: str,
-    control: str,
-    covariates: list[str] | None,
-    layer: str | None,
-) -> None:
-    _validate_frame(adata, condition_column=condition_column, covariates=covariates, layer=layer)
-    levels_present = set(adata.obs[condition_column].astype(str).unique())
-    if treatment not in levels_present:
-        raise ValueError(
-            f"treatment={treatment!r} not in adata.obs[{condition_column!r}]. "
-            f"Available: {sorted(levels_present)}"
-        )
-    if control not in levels_present:
-        raise ValueError(
-            f"control={control!r} not in adata.obs[{condition_column!r}]. "
-            f"Available: {sorted(levels_present)}"
-        )
-    if treatment == control:
-        raise ValueError("treatment and control must be different levels.")
-
-
 def _get_matrix(adata: ad.AnnData, *, layer: str | None) -> np.ndarray:
     from alphaphos.stats._observed import as_intensity_matrix
 
@@ -557,36 +736,6 @@ def _has_missing(X: np.ndarray, *, layer: str | None, missing: str) -> bool:
     if missing == "raise":
         _validate_no_nan(X, layer=layer)
     return True
-
-
-def _two_group_observed(
-    sub: ad.AnnData,
-    X: np.ndarray,
-    *,
-    condition_column: str,
-    treatment: str,
-    control: str,
-    covariates: list[str] | None,
-    trend: bool,
-    min_obs_per_group: int,
-) -> pd.DataFrame:
-    """Two-group moderated t-test on observed values (no imputation, no inmoose)."""
-    from alphaphos.stats._observed import check_group_sizes, contrast_tables, run_observed
-    from alphaphos.stats.design import design_matrix
-
-    labels = sub.obs[condition_column].astype(str).to_numpy()
-    check_group_sizes(labels, [treatment, control], min_obs_per_group)
-    dm = design_matrix(
-        sub, condition_column=condition_column, reference_level=control, covariates=covariates
-    )
-    C = _pairwise_contrast_matrix(dm, condition_column, {"contrast": (treatment, control)})
-    run = run_observed(
-        X, dm, labels, C, ["contrast"], trend=trend, min_obs_per_group=min_obs_per_group
-    )
-    tables = contrast_tables(
-        run, sub.var_names, {"contrast": (treatment, control)}, condition_column=condition_column
-    )
-    return tables["contrast"]
 
 
 def _pairwise_contrast_matrix(
@@ -636,360 +785,6 @@ def _warn_on_small_groups(adata: ad.AnnData, condition_column: str, levels: list
         )
 
 
-# Level sanitisation lives in alphaphos.stats.design so the inmoose path and
-# the clean-room path encode levels identically; these names are kept for
-# backwards compatibility of the private helpers.
-def _sanitize_level(label: str) -> str:
-    return sanitize_and_map_levels([str(label)])[str(label)]
-
-
-_sanitize_and_map_levels = sanitize_and_map_levels
-
-
-def _build_design(
-    adata: ad.AnnData,
-    *,
-    condition_column: str,
-    treatment: str,
-    control: str,
-    covariates: list[str] | None,
-):
-    obs_df = adata.obs.copy()
-
-    # Sanitize the condition column BEFORE it hits patsy, so patsy's dummy
-    # column names (which later flow through inmoose.makeContrasts eval())
-    # are guaranteed to be valid Python identifiers.  Handles level names
-    # like "EGF+", "EGF-", "1uM", "KO/WT", "not treated" -- see
-    # _sanitize_level for the rules.
-    cond_str = obs_df[condition_column].astype(str)
-    cond_map = _sanitize_and_map_levels(cond_str.unique().tolist())
-    obs_df[condition_column] = cond_str.map(cond_map)
-    safe_treatment = cond_map[str(treatment)]
-    safe_control = cond_map[str(control)]
-
-    # Same for any categorical covariate columns.  Continuous (float)
-    # covariates flow through patsy as plain names; integer / bool columns
-    # are rejected as ambiguous (see design.covariate_is_continuous).
-    if covariates:
-        for cov in covariates:
-            col = obs_df[cov]
-            if not covariate_is_continuous(col, name=cov):
-                col_str = col.astype(str)
-                cov_map = sanitize_and_map_levels(col_str.unique().tolist())
-                obs_df[cov] = col_str.map(cov_map)
-
-    formula_parts = [f"0 + {condition_column}"]
-    if covariates:
-        formula_parts.extend(covariates)
-    formula = "~ " + " + ".join(formula_parts)
-    import patsy  # lazy: [stats] extra
-
-    design = patsy.dmatrix(formula, data=obs_df)
-    # Patsy names columns as ``condition[<level>]`` for the no-intercept case.
-    level_treat = f"{condition_column}[{safe_treatment}]"
-    level_ctrl = f"{condition_column}[{safe_control}]"
-    cols = list(design.design_info.column_names)
-    if level_treat not in cols or level_ctrl not in cols:
-        raise ValueError(
-            f"Design matrix missing expected levels {level_treat!r}/{level_ctrl!r}. Got: {cols}"
-        )
-    rank = int(np.linalg.matrix_rank(np.asarray(design)))
-    if rank < len(cols):
-        raise ValueError(
-            f"design matrix is rank-deficient (rank {rank} < {len(cols)} coefficients). "
-            "Common cause: a covariate is perfectly confounded with the condition within "
-            f"the compared samples. Coefficients: {cols}"
-        )
-    return design, {"treatment": level_treat, "control": level_ctrl}
-
-
-def _safe_ebayes(fit2, settings: dict):
-    # inmoose 0.9.1 has a bug when ``df_prior`` returns as a scalar
-    # ``float('inf')`` (pathological homogeneous variance): the check
-    # ``Infdf = df_prior > 1e6`` becomes a Python ``True`` and ``~True == -2``
-    # then tries a DataFrame column lookup, raising ``KeyError: -2``. Real
-    # biological data with heterogeneous per-site variance never produces
-    # inf ``df_prior``. Translate the raw KeyError into a targeted message.
-    from inmoose.limma import eBayes  # lazy: [stats] extra
-
-    try:
-        return eBayes(
-            fit2,
-            trend=settings["trend"],
-            robust=settings["robust"],
-            winsor_tail_p=settings["winsor_tail_p"],
-        )
-    except KeyError as exc:
-        if str(exc) == "-2":
-            raise RuntimeError(
-                "inmoose 0.9.1 eBayes failed with a degenerate variance prior "
-                "(df_prior = inf). This usually means residual variance is "
-                "identical across features -- often synthetic data with "
-                "identical noise. Real biology data with heterogeneous "
-                "per-site variance should not hit this. If you see this on "
-                "real data, add small jitter to X or use trend=True."
-            ) from exc
-        raise
-
-
-def _finalize_result(
-    tt: pd.DataFrame,
-    *,
-    treatment: str,
-    control: str,
-    contrast_string: str,
-) -> pd.DataFrame:
-    renamed = tt.rename(columns=INMOOSE_TOPTABLE_COLS)
-    ordered_cols = ["log2fc", "se", "t_stat", "p_value", "fdr", "B", "ave_expr"]
-    present = [c for c in ordered_cols if c in renamed.columns]
-    result = renamed[present].copy()
-    result.attrs["contrast_string"] = contrast_string
-    result.attrs["contrast_direction"] = (
-        f"log2fc = mean({treatment}) - mean({control}); positive = up in {treatment!r}"
-    )
-    result.attrs["treatment"] = treatment
-    result.attrs["control"] = control
-    return result
-
-
-# =============================================================================
-# Multi-contrast + ANOVA (H3 from the PhosPy borrowings audit).
-# =============================================================================
-
-
-def diff_exp_limma_contrasts(
-    adata: ad.AnnData,
-    *,
-    condition_column: str,
-    contrasts: list[tuple[str, str]] | dict[str, tuple[str, str]],
-    covariates: list[str] | None = None,
-    block_column: str | None = None,
-    layer: str | None = LAYER_INTENSITY_LOG2,
-    joint: bool = True,
-    advanced: dict | None = None,
-    block_model: str = "fixed",
-    missing: str = "observed",
-    min_obs_per_group: int = 2,
-    block_correlation: float | None = None,
-) -> dict[str, pd.DataFrame]:
-    """Multi-contrast moderated t-tests on one ``AnnData``.
-
-    Parameters
-    ----------
-    adata, condition_column, covariates, layer
-        As in :func:`diff_exp_limma`.
-    advanced
-        As in :func:`diff_exp_limma`.  With ``joint=True`` only ``trend``
-        is meaningful (``robust`` / ``winsor_tail_p`` belong to the inmoose
-        backend and raise).
-    contrasts
-        Either a list of ``(treatment, control)`` tuples (keys auto-
-        generated as ``f"{treatment}_vs_{control}"``) or a dict
-        ``{name: (treatment, control)}``.
-    block_column
-        Optional block factor (e.g. ``"patient"``).  Only used when
-        ``joint=True``; see ``block_model`` for how it enters.
-    block_model : {"fixed", "random"}
-        - ``"fixed"`` (default): one coefficient per block level.  Right for
-          paired designs, where every block holds all compared conditions
-          (before/after in the same patient).  A contrast between conditions
-          that never share a block is not estimable; the design is then
-          rank-deficient and raises.
-        - ``"random"``: the block is a random effect.  The within-block
-          correlation is estimated across features by REML (limma's
-          ``duplicateCorrelation``) and the fit is generalised least squares
-          at that correlation.  Required when the condition varies between
-          blocks (diseased vs healthy donors, several samples per donor), and
-          it also recovers between-block information in unbalanced paired
-          designs.  ``.attrs["block_correlation"]`` records the estimate.
-    block_correlation : float, optional
-        Use this within-block correlation instead of estimating it (as the
-        ``correlation`` argument of limma's ``lmFit``).  For
-        ``block_model="random"`` only -- to analyse a subset of samples with
-        the correlation of the whole experiment, or to see how much a result
-        depends on it.
-    missing, min_obs_per_group
-        As in :func:`diff_exp_limma`.  With ``joint=True`` a contrast needs
-        ``min_obs_per_group`` observations in each of its two levels; the
-        variance is pooled over all levels in which the feature passes.
-    joint
-        - ``True`` (default): fit **one** linear model across all samples
-          with all condition levels + covariates + block, then test each
-          contrast on that joint fit.  Uses alphaPhos's own moderation
-          (:mod:`alphaphos.stats.linear_model`) -- proper cross-feature
-          variance shrinkage jointly across all contrasts.  Independent
-          of inmoose.
-        - ``False``: fall back to a loop of :func:`diff_exp_limma` calls,
-          each on the 2-group subset for its contrast.  Uses inmoose per
-          contrast, so ``advanced`` overrides apply.  Per-pair variance
-          estimation (no joint moderation).
-
-    Returns
-    -------
-    dict[str, pandas.DataFrame]
-        One entry per contrast, insertion order preserved.  Columns::
-
-            log2fc / estimate  se  t_stat  p_value  fdr  ave_expr [ df_moderated  prior_variance ]
-
-        ``joint=True`` results carry ``df_moderated`` and ``prior_variance``
-        columns (the joint EB prior, per feature under limma-trend);
-        ``.attrs["prior_df"]`` / ``["trend"]`` record the rest of the prior.  ``joint=False``
-        results match :func:`diff_exp_limma`'s columns exactly (log2fc,
-        se, t_stat, p_value, fdr, B, ave_expr).  With missing values or
-        ``block_model="random"`` the tables also carry ``df_residual``,
-        ``n_observed_treatment`` and ``n_observed_control``, and untestable
-        features are ``NaN``.
-    """
-    from alphaphos.stats._observed import check_block_args, check_missing_args
-
-    check_missing_args(missing, min_obs_per_group)
-    check_block_args(block_column, block_model, block_correlation)
-    if isinstance(contrasts, list):
-        contrasts = {f"{t}_vs_{c}": (t, c) for t, c in contrasts}
-    if not contrasts:
-        raise ValueError("contrasts must be non-empty")
-
-    if not joint:
-        # Per-pair loop.  advanced kwargs pass through to diff_exp_limma.
-        _require_stats_deps("diff_exp_limma_contrasts(joint=False)")
-        if block_column is not None:
-            raise ValueError(
-                "block_column is only supported when joint=True.  For "
-                "joint=False, encode the block factor as a categorical "
-                "covariate via covariates=..."
-            )
-        results: dict[str, pd.DataFrame] = {}
-        for name, pair in contrasts.items():
-            if not isinstance(pair, tuple) or len(pair) != 2:
-                raise ValueError(f"contrasts[{name!r}] must be a (treatment, control) tuple")
-            treatment, control = pair
-            results[name] = diff_exp_limma(
-                adata,
-                condition_column=condition_column,
-                comparison=(treatment, control),
-                covariates=covariates,
-                layer=layer,
-                advanced=advanced,
-                missing=missing,
-                min_obs_per_group=min_obs_per_group,
-            )
-        return results
-
-    # ----- joint=True path (default): use our own moderated stack.
-    settings = _resolve_joint_settings(advanced)
-    _validate_frame(adata, condition_column=condition_column, covariates=covariates, layer=layer)
-    if block_column is not None and block_column not in adata.obs.columns:
-        raise KeyError(f"block_column {block_column!r} not in adata.obs")
-    _refuse_double_batch_correction(adata, covariates=covariates, layer=layer)
-
-    from alphaphos.stats.design import design_matrix
-    from alphaphos.stats.linear_model import (
-        contrasts_fit,
-        fit_prior,
-        lm_fit,
-        moderated_t_test,
-    )
-
-    # Validate the requested contrasts against the observed levels.
-    obs_levels = set(adata.obs[condition_column].astype(str).unique())
-    for name, pair in contrasts.items():
-        if not isinstance(pair, tuple) or len(pair) != 2:
-            raise ValueError(f"contrasts[{name!r}] must be a (treatment, control) tuple")
-        for lv in pair:
-            if str(lv) not in obs_levels:
-                raise ValueError(
-                    f"contrasts[{name!r}] references level {lv!r} which is "
-                    f"not in adata.obs[{condition_column!r}] "
-                    f"(available: {sorted(obs_levels)})"
-                )
-    _warn_on_small_groups(
-        adata, condition_column, sorted({str(lv) for pair in contrasts.values() for lv in pair})
-    )
-
-    X = _get_matrix(adata, layer=layer)
-    has_missing = _has_missing(X, layer=layer, missing=missing)
-    _validate_log_scale(X, layer=layer)
-
-    random_block = block_column is not None and block_model == "random"
-    dm = design_matrix(
-        adata,
-        condition_column=condition_column,
-        covariates=covariates,
-        block_column=None if random_block else block_column,
-    )
-    # One column per contrast.  Condition-column encoding is
-    # ``condition[<sanitized_level>]`` -- map raw level -> sanitized.
-    C = _pairwise_contrast_matrix(dm, condition_column, contrasts)
-
-    stamp = {
-        "analysis": "moderated_t",
-        "adata": adata,
-        "imputation": _imputed_input(adata, layer, caller="diff_exp_limma_contrasts"),
-        "condition_column": condition_column,
-        "levels": list(dm.condition_levels),
-        "covariates": covariates,
-        "block_column": block_column,
-        "block_model": block_model,
-        "layer": layer,
-        "trend": settings["trend"],
-    }
-    if has_missing or random_block:
-        from alphaphos.stats._observed import check_group_sizes, contrast_tables, run_observed
-
-        labels = adata.obs[condition_column].astype(str).to_numpy()
-        check_group_sizes(
-            labels,
-            sorted({str(lv) for pair in contrasts.values() for lv in pair}),
-            min_obs_per_group,
-        )
-        run = run_observed(
-            X,
-            dm,
-            labels,
-            C,
-            list(contrasts.keys()),
-            trend=settings["trend"],
-            min_obs_per_group=min_obs_per_group,
-            block=_block_labels(adata, block_column) if random_block else None,
-            block_correlation=block_correlation,
-        )
-        tables = contrast_tables(run, adata.var_names, contrasts, condition_column=condition_column)
-        for table in tables.values():
-            _stamp(table, engine="observed", **stamp)
-        return tables
-
-    fit = lm_fit(X, dm.frame.to_numpy(), coefficient_labels=dm.coefficient_labels)
-    # Fit the EB prior once (constant or intensity trend), reused across all contrasts.
-    prior = fit_prior(fit, trend=settings["trend"])
-
-    cf = contrasts_fit(fit, C, contrast_labels=list(contrasts.keys()))
-    raw_results = moderated_t_test(
-        cf,
-        var_names=list(adata.var_names),
-        prior=prior,
-    )
-
-    # Normalise column names to match diff_exp_limma's convention (log2fc,
-    # ave_expr) so downstream code that consumes both is uniform.
-    ave_expr = X.mean(axis=0)
-    finalized: dict[str, pd.DataFrame] = {}
-    for name, r in raw_results.items():
-        trt, ctrl = contrasts[name]
-        r = r.rename(columns={"estimate": "log2fc"})
-        r["ave_expr"] = ave_expr
-        r.attrs["contrast_string"] = f"{condition_column}[{trt}]-{condition_column}[{ctrl}]"
-        r.attrs["contrast_direction"] = (
-            f"log2fc = mean({trt}) - mean({ctrl}); positive = up in {trt!r}"
-        )
-        r.attrs["treatment"] = trt
-        r.attrs["control"] = ctrl
-        r.attrs["prior_df"] = prior.prior_df
-        r.attrs["trend"] = prior.trend
-        r.attrs["contrast_name"] = name
-        finalized[name] = _stamp(r, engine="complete", **stamp)
-    return finalized
-
-
 def _block_labels(adata: ad.AnnData, block_column: str) -> np.ndarray:
     """Block label of every sample, for the random-block model."""
     column = adata.obs[block_column]
@@ -1004,19 +799,6 @@ def _block_labels(adata: ad.AnnData, block_column: str) -> np.ndarray:
             "within-block correlation to model; drop block_column."
         )
     return labels
-
-
-def _resolve_joint_settings(advanced: dict | None) -> dict:
-    """Settings for the clean-room path: full validation, but only ``trend`` may be set."""
-    settings = _resolve_stats_settings(advanced)
-    extra = set(advanced or ()) - _JOINT_PATH_KEYS
-    if extra:
-        raise ValueError(
-            f"advanced keys {sorted(extra)} belong to the inmoose eBayes backend and have no "
-            "effect on the clean-room fit (joint=True / diff_exp_anova). Only 'trend' applies "
-            "here; pass joint=False to use the others."
-        )
-    return settings
 
 
 def diff_exp_anova(
@@ -1036,10 +818,10 @@ def diff_exp_anova(
     """Moderated F-test per feature across all condition levels (ANOVA-style).
 
     ``advanced={"trend": bool}`` selects the limma-trend (default) or the
-    constant prior; other keys raise (they belong to the inmoose backend).
+    constant prior, as in :func:`diff_exp`.
 
     ``block_column`` / ``block_model`` add a block factor as in
-    :func:`diff_exp_limma_contrasts` (``"random"`` for repeated measures).
+    :func:`diff_exp` (``"random"`` for repeated measures).
 
     Missing values (``missing="observed"``, the default) are not imputed: a
     feature is tested on the condition levels in which it was observed at
@@ -1051,13 +833,11 @@ def diff_exp_anova(
 
     Answers **"does the mean differ anywhere across the K levels of
     ``condition_column``?"** as a single moderated F-statistic per
-    feature.  Complements :func:`diff_exp_limma` (pairwise) and
-    :func:`diff_exp_limma_contrasts` (multiple named pairwise).
+    feature.  Complements :func:`diff_exp` (named pairwise contrasts).
 
     Uses alphaPhos's own limma-style empirical-Bayes moderation
     (Smyth 2004 fitFDist / moderated F-statistic; see
-    :mod:`alphaphos.stats.linear_model`).  Independent of inmoose --
-    fully working on multi-condition designs.
+    :mod:`alphaphos.stats.linear_model`).
 
     See :func:`alphaphos.stats.linear_model.moderated_f_test` for the
     full docstring; this function is a thin wrapper that builds the
@@ -1081,7 +861,7 @@ def diff_exp_anova(
     :func:`alphaphos.enrichment.pathway_gsea`,
     :func:`alphaphos.enrichment.kinase_activity`) **cannot run on ANOVA
     output** -- they need a per-feature direction (up vs down).  Re-run
-    per-contrast with :func:`diff_exp_limma_contrasts` and hand each
+    per-contrast with :func:`diff_exp` and hand each
     resulting DataFrame to those consumers.
     """
     # Deferred to avoid a circular import at module load.
@@ -1091,7 +871,7 @@ def diff_exp_anova(
 
     check_missing_args(missing, min_obs_per_group)
     check_block_args(block_column, block_model, block_correlation)
-    settings = _resolve_joint_settings(advanced)
+    settings = _resolve_stats_settings(advanced)
     _validate_frame(adata, condition_column=condition_column, covariates=covariates, layer=layer)
     if block_column is not None and block_column not in adata.obs.columns:
         raise KeyError(f"block_column {block_column!r} not in adata.obs")

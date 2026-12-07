@@ -96,13 +96,18 @@ def run_engine(name: str, path: Path, *, net: pd.DataFrame, libs: dict, cache: P
     print(f"[filter] >=3 valid in at least one condition: {filt.n_vars:,} sites")
 
     # ---- 3. differential expression -----------------------------------------
-    de, on_off = timed(
+    on_off = ap.on_off_detection(
+        adata, condition_column="condition", comparison=CONTRAST, min_observed_per_group=3
+    )
+    result = timed(
         "de_observed_only",
-        lambda: ap.diff_exp_limma_observed_only(
-            adata, condition_column="condition", comparison=CONTRAST
+        lambda: ap.diff_exp(
+            adata, condition_column="condition", contrasts=CONTRAST, min_obs_per_group=3
         ),
         rep,
     )
+    # Sites seen in one condition only have no p-value; they are the on/off sites.
+    de = result[result["p_value"].notna()]
     sig = de[de["fdr"] < 0.05]
     rep["de_tested"] = len(de)
     rep["de_sig"] = len(sig)
@@ -110,7 +115,7 @@ def run_engine(name: str, path: Path, *, net: pd.DataFrame, libs: dict, cache: P
     rep["de_down"] = int((sig["log2fc"] < 0).sum())
     rep["on_off"] = {k: int(v) for k, v in on_off["call"].value_counts().items()}
     imp = ap.impute_hybrid(filt.copy())
-    de_imp = ap.diff_exp_limma(imp, condition_column="condition", comparison=CONTRAST)
+    de_imp = ap.diff_exp(imp, condition_column="condition", contrasts=CONTRAST)
     de_imp = ap.annotate_imputed_provenance(
         de_imp, filt, condition_column="condition", comparison=CONTRAST
     )

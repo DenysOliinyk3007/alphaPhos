@@ -26,7 +26,7 @@ from alphaphos.stats import (
     on_off_detection,
     p_value_diagnostics,
 )
-from alphaphos.stats.diff_exp import _HAS_STATS_DEPS
+from alphaphos.stats.linear_model import lm_fit
 from alphaphos.stats.moderated import fit_f_dist
 from alphaphos.stats.protein_adjust import match_sites_to_proteins
 
@@ -216,13 +216,36 @@ class TestOnOffArguments:
 
 class TestZeroVariances:
     def test_rounding_noise_counts_as_zero(self, caplog):
+        # Given 70 constant features out of 100: their residuals are rounding
+        # noise of order eps * 20, not exactly 0
         rng = np.random.default_rng(0)
-        variances = np.concatenate([np.full(70, 1e-31), rng.chisquare(4, size=30) / 4 * 0.2])
+        design = np.repeat(np.eye(2), 3, axis=0)
+        Y = 20.0 + rng.normal(size=(6, 100)) * 0.4
+        Y[:, :70] = rng.normal(20.0, 2.0, size=70)
+        # When the model is fitted
+        fit = lm_fit(Y, design)
+        # Then their residual variances are exact zeros, the others are not
+        assert (fit.sigma_sq[:70] == 0.0).all()
+        assert (fit.sigma_sq[70:] > 0.0).all()
+        with caplog.at_level(logging.WARNING, logger="alphaphos"):
+            prior = fit_f_dist(fit.sigma_sq, residual_df=fit.df_residual)
+        assert "More than half of residual variances are exactly zero" in caplog.text
+        # And the prior scale is not rounding noise
+        assert float(prior.prior_variance) > 1e-8
+
+    def test_a_few_huge_variances_do_not_turn_the_others_into_zeros(self, caplog):
+        # Given 197 ordinary variances and three 1e25 times larger
+        rng = np.random.default_rng(3)
+        variances = np.concatenate([rng.chisquare(4, size=197) / 4, np.full(3, 1e25)])
+        # When the prior is fitted
         with caplog.at_level(logging.WARNING, logger="alphaphos"):
             prior = fit_f_dist(variances, residual_df=4.0)
-        assert "More than half of residual variances are exactly zero" in caplog.text
-        # The prior scale is not rounding noise.
-        assert float(prior.prior_variance) > 1e-8
+        # Then no variance is treated as zero, and the prior scale is not
+        # pulled down to the zero floor (1e-5 * median; it was ~5e-8 when the
+        # ordinary variances were taken for zeros)
+        assert "exactly zero" not in caplog.text
+        assert "Zero sample variances" not in caplog.text
+        assert float(prior.prior_variance) > 1e-3
 
     def test_constant_features_are_not_significant(self):
         rng = np.random.default_rng(1)
@@ -235,6 +258,44 @@ class TestZeroVariances:
         tested = constant["p_value"].notna()
         assert tested.any()
         assert (constant.loc[tested, "p_value"] > 0.5).all()
+
+
+class TestTrendCovariateScale:
+    """The trend depends on the covariate only up to an affine change of units."""
+
+    @pytest.mark.parametrize("method", ["moments", "ml"])
+    def test_the_prior_does_not_change_with_the_covariate_units(self, method):
+        # Given variances with an intensity trend, and the covariate once in
+        # its own units and once as 1e9 * covariate + 1e10
+        rng = np.random.default_rng(4)
+        covariate = rng.normal(20.0, 2.0, size=500)
+        scale = 0.1 + 0.4 * np.exp(-(covariate - 14.0) / 4.0)
+        true_variances = scale * 5.0 / rng.chisquare(5, size=500)  # prior df 5
+        variances = true_variances * rng.chisquare(4, size=500) / 4
+        # When the prior is fitted on each
+        a = fit_f_dist(variances, residual_df=4.0, covariate=covariate, method=method)
+        b = fit_f_dist(variances, residual_df=4.0, covariate=1e9 * covariate + 1e10, method=method)
+        # Then the two priors are the same (to the ML optimizer's tolerance)
+        assert b.prior_df == pytest.approx(a.prior_df, rel=1e-6)
+        np.testing.assert_allclose(b.prior_variance, a.prior_variance, rtol=1e-6)
+
+    def test_extreme_covariate_values_match_inmoose(self):
+        # Given a covariate with a few values 1e10 away from the others: the
+        # spline basis is ill-conditioned unless it is rescaled
+        pytest.importorskip("inmoose")
+        from inmoose.limma import fitFDist
+
+        rng = np.random.default_rng(5)
+        covariate = rng.normal(20.0, 2.0, size=400)
+        covariate[:3] = [-2e10, 1e10, 3e10]
+        true_variances = 5.0 / rng.chisquare(5, size=400)  # prior df 5
+        variances = true_variances * rng.chisquare(4, size=400) / 4
+        # When both fit the trended prior
+        ours = fit_f_dist(variances, residual_df=4.0, covariate=covariate)
+        ref = fitFDist(variances.copy(), 4.0, covariate=covariate.copy())
+        # Then they agree
+        assert ours.prior_df == pytest.approx(float(ref["df2"]), rel=1e-8)
+        np.testing.assert_allclose(ours.prior_variance, ref["scale"], rtol=1e-8)
 
 
 class TestTrendCovariateWithTies:
@@ -383,7 +444,6 @@ class TestImputedInput:
         assert on_measured.attrs["imputation"] is None
         assert on_imputed.attrs["imputation"]["methods"] == ("knn_site_based",)
 
-    @pytest.mark.skipif(not _HAS_STATS_DEPS, reason="complete matrix: inmoose + patsy path")
     def test_share_refers_to_the_samples_of_the_comparison(self):
         from alphaphos.preprocess.impute import impute_knn_site_based
 

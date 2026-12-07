@@ -71,8 +71,7 @@ def _require_columns(table: pd.DataFrame, what: str) -> None:
         raise ValueError(
             f"{what} lacks column(s) {missing}. Protein adjustment needs the standard error "
             "and the moderated degrees of freedom of each contrast: make the table with "
-            "alphaphos.diff_exp_limma_contrasts (its tables carry 'df_moderated'; the "
-            "two-group diff_exp_limma on a complete matrix does not)."
+            "alphaphos.diff_exp."
         )
 
 
@@ -143,7 +142,7 @@ def adjust_for_protein(
     ----------
     phospho_result : pandas.DataFrame
         Site-level table of ONE contrast with ``log2fc``, ``se`` and
-        ``df_moderated`` (from :func:`alphaphos.diff_exp_limma_contrasts`),
+        ``df_moderated`` (from :func:`alphaphos.diff_exp`),
         indexed by site key.
     protein_result : pandas.DataFrame
         Protein-level table of the SAME contrast, with the same columns,
@@ -297,7 +296,7 @@ def diff_exp_protein_adjusted(
     adata_protein: ad.AnnData,
     *,
     condition_column: str,
-    contrasts: list[tuple[str, str]] | dict[str, tuple[str, str]],
+    contrasts: tuple[str, str] | list[tuple[str, str]] | dict[str, tuple[str, str]],
     covariates: list[str] | None = None,
     block_column: str | None = None,
     block_model: str = "fixed",
@@ -308,31 +307,32 @@ def diff_exp_protein_adjusted(
     min_obs_per_group: int = 2,
     alpha: float = 0.05,
     site_to_protein: Mapping[str, str] | None = None,
-) -> dict[str, pd.DataFrame]:
+) -> pd.DataFrame | dict[str, pd.DataFrame]:
     """Protein-adjusted phosphosite contrasts from a phospho and a proteome ``AnnData``.
 
-    Fits the same contrasts in both data sets with
-    :func:`alphaphos.diff_exp_limma_contrasts` (same ``covariates``, block and
-    missing-value options) and combines every contrast with
-    :func:`adjust_for_protein`.  The two objects need the same
+    Fits the same contrasts in both data sets with :func:`alphaphos.diff_exp`
+    (same ``covariates``, block and missing-value options) and combines every
+    contrast with :func:`adjust_for_protein`.  The two objects need the same
     ``condition_column`` levels -- not the same samples, and no run pairing.
 
     Returns
     -------
-    dict[str, pandas.DataFrame]
-        One table per contrast as described in :func:`adjust_for_protein`.
+    pandas.DataFrame or dict[str, pandas.DataFrame]
+        One table per contrast as described in :func:`adjust_for_protein`:
+        a single table for one ``(treatment, control)`` tuple, else
+        ``{name: table}`` as in :func:`alphaphos.diff_exp`.
         ``.attrs["phospho_table"]`` / ``["protein_table"]`` are not kept;
-        call :func:`alphaphos.diff_exp_limma_contrasts` yourself if you need
-        the two fits.
+        call :func:`alphaphos.diff_exp` yourself if you need the two fits.
     """
-    from alphaphos.stats.diff_exp import diff_exp_limma_contrasts
+    from alphaphos.stats.diff_exp import _normalise_contrasts, diff_exp
 
     for name, adata in (("adata_phospho", adata_phospho), ("adata_protein", adata_protein)):
         if condition_column not in adata.obs.columns:
             raise KeyError(f"condition_column {condition_column!r} not in {name}.obs")
+    pairs, single = _normalise_contrasts(contrasts)
     shared = {
         "condition_column": condition_column,
-        "contrasts": contrasts,
+        "contrasts": pairs,
         "covariates": covariates,
         "block_column": block_column,
         "block_model": block_model,
@@ -340,11 +340,12 @@ def diff_exp_protein_adjusted(
         "missing": missing,
         "min_obs_per_group": min_obs_per_group,
     }
-    site_tables = diff_exp_limma_contrasts(adata_phospho, layer=layer, **shared)
-    protein_tables = diff_exp_limma_contrasts(adata_protein, layer=protein_layer, **shared)
-    return {
+    site_tables = diff_exp(adata_phospho, layer=layer, **shared)
+    protein_tables = diff_exp(adata_protein, layer=protein_layer, **shared)
+    adjusted = {
         name: adjust_for_protein(
             site_tables[name], protein_tables[name], alpha=alpha, site_to_protein=site_to_protein
         )
         for name in site_tables
     }
+    return next(iter(adjusted.values())) if single else adjusted

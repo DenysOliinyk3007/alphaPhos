@@ -112,7 +112,7 @@ A `pd.DataFrame`, one row per (library, term) pair that met `min_set_size`, sort
 ```python
 import alphaphos as ap
 
-result = ap.diff_exp_limma(adata, condition_column="condition", comparison=("EGF", "ctrl"))
+result = ap.diff_exp(adata, condition_column="condition", contrasts=("EGF", "ctrl"))
 
 # Default: max_abs collapse, 1000 permutations, all default libraries
 gsea = ap.enrichment.pathway_gsea(result)

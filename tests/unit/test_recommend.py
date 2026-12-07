@@ -241,8 +241,9 @@ class TestDecideDE:
 
     def test_primary_de_has_both_hooks(self):
         _name, _why, snippet = _decide_de("primary_de")
-        assert "limma_observed_only" in snippet
-        assert "limma_contrasts" in snippet
+        assert "ap.diff_exp(" in snippet
+        assert "ap.on_off_detection(" in snippet
+        assert "limma_observed_only" not in snippet
 
 
 class TestDecideImputer:

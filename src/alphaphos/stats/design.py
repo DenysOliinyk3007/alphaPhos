@@ -1,7 +1,7 @@
 """Typed experimental-design matrix construction for limma-style analyses.
 
-Companion to :func:`alphaphos.diff_exp_limma` (2-group) and the multi-contrast
-functions :func:`alphaphos.diff_exp_anova` + :func:`alphaphos.diff_exp_limma_contrasts`.
+Companion to :func:`alphaphos.diff_exp` (contrasts) and
+:func:`alphaphos.diff_exp_anova` (F-test).
 The design matrix is the ``(n_samples, n_coefficients)`` numeric encoding of
 the experimental design; contrasts (the questions asked on top of the fit) live
 elsewhere.
@@ -66,8 +66,8 @@ class DesignMatrix:
         alignment.
     level_sanitization : dict[str, str]
         Maps original condition-level strings to the sanitized identifiers
-        that appear in ``frame.columns`` (patsy / inmoose require valid
-        Python identifiers because ``makeContrasts`` eval()s the string).
+        that appear in ``frame.columns`` (valid Python identifiers, so the
+        coefficient names are stable and safe to use in formulas).
     """
 
     frame: pd.DataFrame
@@ -185,8 +185,8 @@ def design_matrix(
             f"({level_order[0]!r}); need at least 2 for a differential design."
         )
 
-    # Sanitize levels for identifier-safety (inmoose.makeContrasts eval()s
-    # the contrast strings, so column names must be valid Python idents).
+    # Sanitize levels to identifiers so coefficient names are stable
+    # (``EGF+`` / ``EGF-`` must not collide or break formula-style names).
     level_sanitization = sanitize_and_map_levels(level_order)
 
     # Validate covariates + block against the reserved-names set + presence.
@@ -327,8 +327,7 @@ def sanitize_and_map_levels(labels: list[str]) -> dict[str, str]:
 
     Levels like ``"EGF+"``, ``"D1120_Healthy_Scar"``, ``"KO/WT"`` all become
     identifier-safe.  Collisions are resolved by suffixing ``_2``, ``_3``, ...
-    Shared by :mod:`alphaphos.stats.design` and the inmoose path in
-    :mod:`alphaphos.stats.diff_exp` so both encode levels identically.
+    Used by :func:`design_matrix` for condition, covariate and block levels.
     """
     seen: dict[str, str] = {}
     used: set[str] = set()

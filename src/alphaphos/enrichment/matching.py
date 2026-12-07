@@ -304,7 +304,7 @@ def attach_site_ids(
     Parameters
     ----------
     result
-        DataFrame from :func:`alphaphos.diff_exp_limma` (indexed by
+        DataFrame from :func:`alphaphos.diff_exp` (indexed by
         var_names) or any DataFrame carrying alphaphos-style keys.
     key_column
         Column holding the keys.  If ``None``, uses ``result.index``.

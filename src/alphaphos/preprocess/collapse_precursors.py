@@ -563,10 +563,10 @@ def aggregate_to_site_level(
     dropped.
 
     Enables the KSEA / kinase-activity hand-off from a precursor-level
-    ``diff_exp_limma`` result::
+    ``diff_exp`` result::
 
         adata = ap.collapse_precursors(psm, ...)
-        result = ap.diff_exp_limma(adata, ...)
+        result = ap.diff_exp(adata, ...)
         site_view = ap.precursor_to_site_view(adata, require_localization=0.75)
         site_result = ap.aggregate_to_site_level(result, site_view)
         ksea = ap.enrichment.kinase_activity(
@@ -577,7 +577,7 @@ def aggregate_to_site_level(
     ----------
     precursor_result
         DataFrame indexed by precursor_key (matching ``site_view.index``).
-        Usually the output of :func:`diff_exp_limma` run on a precursor-level
+        Usually the output of :func:`alphaphos.diff_exp` run on a precursor-level
         AnnData.
     site_view
         Output of :func:`precursor_to_site_view`.  Must carry a ``site_key``

@@ -245,12 +245,12 @@ def _decide_de(goal: Goal) -> tuple[str, str, str]:
         return ("(none — visualization/profiling only)", "no DE step requested", "")
     if goal == "interaction_de":
         return (
-            "ap.diff_exp_limma_contrasts",
+            "ap.diff_exp",
             "interaction → limma-trend with explicit interaction contrasts",
             (
                 "# one combined factor column, e.g. adata.obs['{primary}_x_{secondary}'] = "
                 "adata.obs['{primary}'].astype(str) + '_' + adata.obs['{secondary}'].astype(str)\n"
-                "results = ap.diff_exp_limma_contrasts(\n"
+                "results = ap.diff_exp(\n"
                 "    adata,\n"
                 '    condition_column="{primary}_x_{secondary}",\n'
                 '    contrasts={{"<trt_lvl2>_vs_<ctrl_lvl2>": ("<trt>_<lvl2>", "<ctrl>_<lvl2>")}},\n'
@@ -259,23 +259,29 @@ def _decide_de(goal: Goal) -> tuple[str, str, str]:
         )
     if goal == "marginal_de":
         return (
-            "ap.diff_exp_limma_observed_only",
-            "marginal DE → limma on observed values, per-feature complete-case",
+            "ap.diff_exp + ap.on_off_detection",
+            "marginal DE → limma on observed values, no imputation; on/off sites reported apart",
             (
-                "results, on_off = ap.diff_exp_limma_observed_only(\n"
+                "results = ap.diff_exp(\n"
+                '    adata, condition_column="{primary}", contrasts=("<treatment>", "<control>")\n'
+                ")\n"
+                "on_off = ap.on_off_detection(\n"
                 '    adata, condition_column="{primary}", comparison=("<treatment>", "<control>")\n'
                 ")"
             ),
         )
     return (
-        "ap.diff_exp_limma_observed_only (+ ap.diff_exp_limma_contrasts)",
-        "primary DE → main effects + interaction contrasts, per-feature complete-case",
+        "ap.diff_exp (+ ap.on_off_detection)",
+        "primary DE → main effects + interaction contrasts, on observed values",
         (
-            "main, on_off = ap.diff_exp_limma_observed_only(\n"
+            "main = ap.diff_exp(\n"
+            '    adata, condition_column="{primary}", contrasts=("<treatment>", "<control>")\n'
+            ")\n"
+            "on_off = ap.on_off_detection(\n"
             '    adata, condition_column="{primary}", comparison=("<treatment>", "<control>")\n'
             ")\n"
             "# interaction contrasts on a combined factor column:\n"
-            '# inter = ap.diff_exp_limma_contrasts(adata, condition_column="{primary}_x_{secondary}", '
+            '# inter = ap.diff_exp(adata, condition_column="{primary}_x_{secondary}", '
             "contrasts={{...}})"
         ),
     )

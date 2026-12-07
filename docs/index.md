@@ -26,7 +26,8 @@ IO readers, the collapse pipeline and preprocessing, statistics, enrichment
 ```bash
 git clone https://github.com/DenysOliinyk3007/alphaPhos.git
 cd alphaPhos
-pip install -e ".[stats]"
+pip install -e .                 # base, including differential expression
+pip install -e ".[stats]"        # + ComBat batch correction (inmoose, patsy)
 ```
 
 See the [README](https://github.com/DenysOliinyk3007/alphaPhos#install) for

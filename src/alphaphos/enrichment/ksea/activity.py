@@ -74,7 +74,7 @@ def kinase_activity(
     Parameters
     ----------
     diff_exp_result
-        DataFrame from :func:`alphaphos.diff_exp_limma` (indexed by
+        DataFrame from :func:`alphaphos.diff_exp` (indexed by
         ``Protein|Gene|Site|Mult`` keys) or an already-canonicalised
         DataFrame with ``Protein_AApos`` site IDs.  Auto-detected from
         the index format.
@@ -156,7 +156,7 @@ def kinase_activity(
                 "output.  Kinase activity inference (ULM/MLM) requires a "
                 "**signed** per-site statistic to infer activation vs "
                 "inhibition, which ANOVA does not produce.  Re-run "
-                "per-contrast with diff_exp_limma_contrasts(...) and pass "
+                "per-contrast with diff_exp(...) and pass "
                 "each contrast's DataFrame to kinase_activity separately."
             )
         raise ValueError(

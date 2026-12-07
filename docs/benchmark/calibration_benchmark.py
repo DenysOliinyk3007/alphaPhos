@@ -118,10 +118,10 @@ def de_methods(Y: np.ndarray, obs: pd.DataFrame) -> dict[str, pd.DataFrame]:
     """Every analysis returns a table with p_value / fdr indexed like the features."""
     a = make_adata(Y, obs)
     out: dict[str, pd.DataFrame] = {}
-    kw = {"condition_column": "condition", "comparison": ("trt", "ctrl")}
+    kw = {"condition_column": "condition", "contrasts": ("trt", "ctrl")}
     for m in (1, 2, 3):
         if m <= (obs["condition"] == "trt").sum():
-            out[f"observed_min{m}"] = ap.diff_exp_limma(a, min_obs_per_group=m, **kw)
+            out[f"observed_min{m}"] = ap.diff_exp(a, min_obs_per_group=m, **kw)
 
     # The estimators of the variance prior under unequal df, at 2 values per group.
     group = (obs["condition"] == "trt").to_numpy()
@@ -142,15 +142,24 @@ def de_methods(Y: np.ndarray, obs: pd.DataFrame) -> dict[str, pd.DataFrame]:
         a, min_valid_frac=0.7, group_column="condition", keep_strategy="any", layer=LAYER
     )
     imp = ap.impute_hybrid(f.copy(), layer=LAYER)
-    out["impute_hybrid_70any"] = ap.diff_exp_limma(imp, **kw).reindex(a.var_names)
+    out["impute_hybrid_70any"] = ap.diff_exp(imp, **kw).reindex(a.var_names)
     imp = ap.impute_knn_site_based(f.copy(), layer=LAYER)
-    out["impute_knn_70any"] = ap.diff_exp_limma(imp, **kw).reindex(a.var_names)
+    out["impute_knn_70any"] = ap.diff_exp(imp, **kw).reindex(a.var_names)
 
-    # The two-step helper of the package, with and without its default imputer.
+    # What diff_exp_limma_observed_only did (removed in 0.25.2): keep the sites
+    # seen at least 3 times in both groups, impute their gaps or not, test.
+    min_obs = min(3, int(group.sum()))
+    on_off = ap.on_off_detection(
+        a,
+        condition_column="condition",
+        comparison=("trt", "ctrl"),
+        min_observed_per_group=min_obs,
+        layer=LAYER,
+    )
+    both = a[:, on_off.index[on_off["call"] == "both"]].copy()
     for imputer in ("hybrid", None):
-        res, _ = ap.diff_exp_limma_observed_only(
-            a, min_observed_per_group=min(3, int(group.sum())), imputer=imputer, **kw
-        )
+        sub = ap.impute_hybrid(both.copy(), layer=LAYER) if imputer == "hybrid" else both
+        res = ap.diff_exp(sub, min_obs_per_group=min_obs, **kw)
         out[f"observed_only_{imputer}"] = res.reindex(a.var_names)
     return out
 
@@ -407,13 +416,13 @@ def run_null_splits(args: argparse.Namespace) -> None:
             kw = {"condition_column": "pseudo", "contrasts": [("b", "a")], "covariates": covariates}
             block = {"block_column": args.unit_column, "block_model": "random"}
             tables = {
-                "samples_independent": ap.diff_exp_limma_contrasts(sub, **kw)["b_vs_a"],
-                "random_block": ap.diff_exp_limma_contrasts(sub, **block, **kw)["b_vs_a"],
-                "samples_independent_imputed_dense": ap.diff_exp_limma_contrasts(imputed, **kw)[
-                    "b_vs_a"
-                ].reindex(sub.var_names),
-                "one_value_per_unit": ap.diff_exp_limma(
-                    aggregate, condition_column="pseudo", comparison=("b", "a")
+                "samples_independent": ap.diff_exp(sub, **kw)["b_vs_a"],
+                "random_block": ap.diff_exp(sub, **block, **kw)["b_vs_a"],
+                "samples_independent_imputed_dense": ap.diff_exp(imputed, **kw)["b_vs_a"].reindex(
+                    sub.var_names
+                ),
+                "one_value_per_unit": ap.diff_exp(
+                    aggregate, condition_column="pseudo", contrasts=("b", "a")
                 ),
             }
             for name in ("samples_independent", "random_block", "one_value_per_unit"):

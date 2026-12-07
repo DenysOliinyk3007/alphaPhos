@@ -529,8 +529,9 @@ review §3) and is not an alphaPhos property; alphaPhos is faithful to each repo
 
 `docs/benchmark/e2e_egf_hela.py` runs the full default pipeline — read → `collapse_sites`
 (engine defaults: `condition` strategy, MS2 for Spectronaut, MS1 for DIA-NN) →
-`filter_by_completeness` → `diff_exp_limma_observed_only` (+ impute-all limma for
-comparison) → `kinase_activity` (OmniPath, ULM on moderated t) → `pathway_enrichment`
+`filter_by_completeness` → `on_off_detection` + `diff_exp` on the observed values (this run
+used `diff_exp_limma_observed_only`, which 0.25.2 replaced by these two calls) (+ impute-all
+`diff_exp` for comparison) → `kinase_activity` (OmniPath, ULM on moderated t) → `pathway_enrichment`
 (Enrichr KEGG + Hallmark, phosphoproteome background) → `pathway_gsea` (Hallmark) →
 site-level `ora` / `gsea` on the shipped PTM libraries — on both searches of the six raw
 files, then compares the biology. Requires the `[enrichment]` extra and network access.
@@ -557,7 +558,7 @@ Two observations worth keeping in mind when reading such runs:
 
 - **EGFR autophosphorylation sites (Y1172, Y1197, Y1110, Y727/Y869) are on/off events**,
   not limma hits: they are unquantified in unstimulated cells, so
-  `diff_exp_limma_observed_only` correctly reports them in the detection table
+  `on_off_detection` correctly reports them in the detection table
   (`on_in_treatment`) and only the impute-all path gives them a p-value — driven by
   imputed values.
 - ~30% of impute-all hits are imputed-driven in **both** engines; the observed-only flow

@@ -11,7 +11,7 @@ Typical use::
 
     import alphaphos as ap
 
-    ap.viz.volcano(result)                          # diff_exp_limma table
+    ap.viz.volcano(result)                          # diff_exp table
     ap.viz.site_abundance(adata, site_key)           # replicates behind a hit
     ap.viz.embedding(adata, basis="pca")             # after ap.dimred.pca
     ap.viz.kinase_activity_bar(ksea)

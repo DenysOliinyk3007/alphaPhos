@@ -210,7 +210,7 @@ def kinase_activity_calibrated(
         Samples x sites, log2 intensities in ``layer``, ``NaN`` = not measured.
     condition_column, comparison, covariates, block_column, block_model, layer,
     advanced, missing, min_obs_per_group
-        The differential test, as in :func:`alphaphos.diff_exp_limma_contrasts`;
+        The differential test, as in :func:`alphaphos.diff_exp`;
         ``comparison`` is ``(treatment, control)`` and only the samples of
         these two levels are used.
     unit_column
@@ -283,7 +283,7 @@ def kinase_activity_calibrated(
     from alphaphos.stats._observed import as_intensity_matrix, check_block_args
     from alphaphos.stats.design import design_matrix
     from alphaphos.stats.diagnostics import _relabelings
-    from alphaphos.stats.diff_exp import diff_exp_limma_contrasts
+    from alphaphos.stats.diff_exp import diff_exp
     from alphaphos.stats.linear_model_observed import residuals_observed
 
     if stat_col not in ("t_stat", "log2fc"):
@@ -339,7 +339,7 @@ def kinase_activity_calibrated(
     previous_level = package_logger.level
 
     # ---- the real test
-    real = diff_exp_limma_contrasts(
+    real = diff_exp(
         sub,
         condition_column=condition_column,
         contrasts={"contrast": (treatment, control)},
@@ -416,7 +416,7 @@ def kinase_activity_calibrated(
         for b, flags in enumerate(relabelings):
             null.obs[_NULL_COLUMN] = np.where(flags, "treatment", "control")
             try:
-                table = diff_exp_limma_contrasts(
+                table = diff_exp(
                     null,
                     condition_column=_NULL_COLUMN,
                     contrasts={"contrast": ("treatment", "control")},

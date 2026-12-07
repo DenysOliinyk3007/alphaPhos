@@ -99,7 +99,7 @@ def ora(
     ----------
     hits
         Site IDs (``Protein_AApos``) called significant by upstream
-        analysis (e.g. FDR<0.05 in ``diff_exp_limma``).
+        analysis (e.g. FDR<0.05 in ``diff_exp``).
     background
         Site IDs measured by the assay (the "universe").  This MUST be
         the assayed sites, not the whole DB -- see docstring for why.

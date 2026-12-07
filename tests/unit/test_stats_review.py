@@ -1,11 +1,12 @@
 """Regression tests from the 2026-09-13 review of :mod:`alphaphos.stats`.
 
-Each class pins one finding.  The inmoose-backed cases are skipped when the
-``[stats]`` extra is absent; the clean-room cases always run.
+Each class pins one finding.  The comparisons with inmoose are skipped when
+the ``[stats]`` extra is absent; everything else always runs.
 """
 
 from __future__ import annotations
 
+import importlib.util
 import logging
 
 import anndata as ad
@@ -16,15 +17,17 @@ from scipy.stats import f as f_dist
 
 from alphaphos.stats.design import covariate_is_continuous, design_matrix
 from alphaphos.stats.diff_exp import (
-    _HAS_STATS_DEPS,
     _resolve_stats_settings,
+    diff_exp,
     diff_exp_anova,
-    diff_exp_limma_contrasts,
 )
 from alphaphos.stats.linear_model import lm_fit, moderated_f_test
 from alphaphos.stats.moderated import fit_f_dist
 
-_needs_inmoose = pytest.mark.skipif(not _HAS_STATS_DEPS, reason="inmoose + patsy not installed")
+_needs_inmoose = pytest.mark.skipif(
+    importlib.util.find_spec("inmoose") is None or importlib.util.find_spec("patsy") is None,
+    reason="inmoose + patsy not installed",
+)
 
 
 def _adata(n_per_group=4, groups=("A", "B", "C"), p=300, seed=0, **obs_cols) -> ad.AnnData:
@@ -70,34 +73,41 @@ class TestIntegerCovariates:
         ]
         assert "age" in dm.frame.columns
 
-    @_needs_inmoose
-    def test_diff_exp_limma_rejects_int_batch(self):
-        import alphaphos as ap
-
+    def test_diff_exp_rejects_int_batch(self):
         a = _adata(batch=[1, 2, 3, 1] * 3)
-        with pytest.raises(ValueError, match="ambiguous"):
-            ap.diff_exp_limma(
-                a, condition_column="condition", comparison=("B", "A"), covariates=["batch"]
-            )
+        for joint in (True, False):
+            with pytest.raises(ValueError, match="ambiguous"):
+                diff_exp(
+                    a,
+                    condition_column="condition",
+                    contrasts=("B", "A"),
+                    covariates=["batch"],
+                    joint=joint,
+                )
 
 
 # ---------------------------------------------------------------------------
-# A3 -- joint / ANOVA paths carry the same guards as diff_exp_limma
+# A3 -- every path carries the same guards
 # ---------------------------------------------------------------------------
 
 
 class TestJointPathGuards:
-    def test_inmoose_only_advanced_keys_raise_on_joint_path(self):
+    def test_winsor_tail_p_is_ignored_with_a_warning(self):
+        # It only ever reached inmoose's eBayes, where it did nothing without
+        # the robust prior; since 0.25.2 it is dropped with a DeprecationWarning.
         a = _adata()
-        with pytest.raises(ValueError, match="joint=False"):
-            diff_exp_limma_contrasts(
+        with pytest.warns(DeprecationWarning, match="winsor_tail_p"):
+            r = diff_exp(
                 a,
                 condition_column="condition",
-                contrasts={"c": ("B", "A")},
+                contrasts=("B", "A"),
                 advanced={"winsor_tail_p": (0.01, 0.05)},
             )
-        # trend IS a clean-room setting and must be accepted.
-        r = diff_exp_limma_contrasts(
+        assert r.attrs["trend"] is True
+        with pytest.raises(ValueError, match="Unknown advanced keys"):
+            diff_exp(a, condition_column="condition", contrasts=("B", "A"), advanced={"x": 1})
+        # trend is accepted.
+        r = diff_exp(
             a, condition_column="condition", contrasts={"c": ("B", "A")}, advanced={"trend": False}
         )["c"]
         assert r.attrs["trend"] is False
@@ -110,7 +120,7 @@ class TestJointPathGuards:
         a = _adata()
         a.var_names = ["dup", "dup", *list(a.var_names[2:])]
         with pytest.raises(ValueError, match="unique"):
-            diff_exp_limma_contrasts(a, condition_column="condition", contrasts={"c": ("B", "A")})
+            diff_exp(a, condition_column="condition", contrasts={"c": ("B", "A")})
         with pytest.raises(ValueError, match="unique"):
             diff_exp_anova(a, condition_column="condition")
 
@@ -120,7 +130,7 @@ class TestJointPathGuards:
             "batch_correction": {"layer": "intensity_log2", "batch_column": "batch"}
         }
         with pytest.raises(ValueError, match="Double batch correction"):
-            diff_exp_limma_contrasts(
+            diff_exp(
                 a, condition_column="condition", contrasts={"c": ("B", "A")}, covariates=["batch"]
             )
         with pytest.raises(ValueError, match="Double batch correction"):
@@ -139,49 +149,43 @@ class TestJointPathGuards:
     def test_small_group_warning_on_joint_path(self, caplog):
         a = _adata(n_per_group=2)
         with caplog.at_level(logging.WARNING, logger="alphaphos.stats.diff_exp"):
-            diff_exp_limma_contrasts(a, condition_column="condition", contrasts={"c": ("B", "A")})
+            diff_exp(a, condition_column="condition", contrasts={"c": ("B", "A")})
         assert any("Small groups" in r.message for r in caplog.records)
 
 
 # ---------------------------------------------------------------------------
-# A4 / C5 -- inmoose path: string-compared levels, confounded covariate message
+# A4 / C5 -- string-compared levels, confounded covariate message
 # ---------------------------------------------------------------------------
 
 
-@_needs_inmoose
-class TestInmoosePathRobustness:
-    def test_integer_coded_condition_levels_work(self):
-        import alphaphos as ap
-
+class TestTwoGroupRobustness:
+    @pytest.mark.parametrize("joint", [True, False])
+    def test_integer_coded_condition_levels_work(self, joint):
         a = _adata(groups=(1, 2, 3))  # int-coded condition column
-        r = ap.diff_exp_limma(a, condition_column="condition", comparison=("2", "1"))
+        r = diff_exp(a, condition_column="condition", contrasts=("2", "1"), joint=joint)
         assert len(r) == a.n_vars
         manual = a.X[a.obs["condition"] == 2].mean(0) - a.X[a.obs["condition"] == 1].mean(0)
         np.testing.assert_allclose(r["log2fc"].to_numpy(), manual)
-        r2 = ap.diff_exp_limma(a, condition_column="condition", comparison=(2, 1))
+        r2 = diff_exp(a, condition_column="condition", contrasts=(2, 1), joint=joint)
         np.testing.assert_array_equal(r2["log2fc"].to_numpy(), r["log2fc"].to_numpy())
 
     def test_confounded_covariate_gives_clear_error(self):
-        import alphaphos as ap
-
         a = _adata()
         a.obs["site"] = a.obs["condition"].astype(str)  # perfectly confounded
         with pytest.raises(ValueError, match="rank-deficient"):
-            ap.diff_exp_limma(
-                a, condition_column="condition", comparison=("B", "A"), covariates=["site"]
+            diff_exp(
+                a,
+                condition_column="condition",
+                contrasts=("B", "A"),
+                covariates=["site"],
+                joint=False,
             )
 
     def test_settings_type_validation(self):
         with pytest.raises(ValueError, match="trend must be bool"):
             _resolve_stats_settings({"trend": 1})
-        with pytest.raises(ValueError, match="winsor_tail_p"):
-            _resolve_stats_settings({"winsor_tail_p": (0.05,)})
-        with pytest.raises(ValueError, match="winsor_tail_p"):
-            _resolve_stats_settings({"winsor_tail_p": (0.05, 0.9)})
-        assert _resolve_stats_settings({"winsor_tail_p": [0.05, 0.1]})["winsor_tail_p"] == (
-            0.05,
-            0.1,
-        )
+        with pytest.raises(ValueError, match="robust must be bool"):
+            _resolve_stats_settings({"robust": "no"})
 
 
 # ---------------------------------------------------------------------------
@@ -219,50 +223,6 @@ class TestLimmaFidelity:
         prior = fit_f_dist(v, residual_df=6)
         assert not np.isfinite(prior.prior_df)
         assert prior.prior_variance == pytest.approx(2.0)
-
-
-# ---------------------------------------------------------------------------
-# C4 -- observed-only wrapper imputes the layer it tests
-# ---------------------------------------------------------------------------
-
-
-@_needs_inmoose
-class TestObservedOnlyLayerHandling:
-    def _sparse(self):
-        a = _adata(n_per_group=4, groups=("trt", "ctrl"))
-        X = a.layers["intensity_log2"]
-        X[0, :50] = np.nan  # sparse cells, still >= 3 observed per group
-        a.layers["intensity_log2"] = X
-        a.layers["other"] = X.copy()
-        a.X = X.copy()
-        return a
-
-    def test_non_default_layer_is_imputed_and_tested(self):
-        import alphaphos as ap
-
-        a = self._sparse()
-        res, on_off = ap.diff_exp_limma_observed_only(
-            a,
-            condition_column="condition",
-            comparison=("trt", "ctrl"),
-            layer="other",
-            imputer="hybrid",
-        )
-        assert len(res) == int((on_off["call"] == "both").sum()) == a.n_vars
-        assert not res["imputed_driven"].any()
-
-    def test_layer_none_with_imputer_rejected(self):
-        import alphaphos as ap
-
-        a = self._sparse()
-        with pytest.raises(ValueError, match="layer=None"):
-            ap.diff_exp_limma_observed_only(
-                a,
-                condition_column="condition",
-                comparison=("trt", "ctrl"),
-                layer=None,
-                imputer="hybrid",
-            )
 
 
 # ---------------------------------------------------------------------------
@@ -304,9 +264,7 @@ def _trend_adata(n_per_group=4, groups=("A", "B", "C"), p=2000, seed=3) -> ad.An
 class TestTrendPrior:
     def test_trended_prior_is_per_feature_and_follows_intensity(self):
         a = _trend_adata()
-        r = diff_exp_limma_contrasts(a, condition_column="condition", contrasts={"c": ("B", "A")})[
-            "c"
-        ]
+        r = diff_exp(a, condition_column="condition", contrasts={"c": ("B", "A")})["c"]
         pv = r["prior_variance"].to_numpy()
         assert r.attrs["trend"] is True
         assert pv.shape == (a.n_vars,)
@@ -315,7 +273,7 @@ class TestTrendPrior:
 
     def test_constant_prior_when_trend_false(self):
         a = _trend_adata()
-        r = diff_exp_limma_contrasts(
+        r = diff_exp(
             a, condition_column="condition", contrasts={"c": ("B", "A")}, advanced={"trend": False}
         )["c"]
         assert r.attrs["trend"] is False
@@ -326,7 +284,7 @@ class TestTrendPrior:
         # nsmallest / nlargest raise (pandas compares attrs inside concat).
         a = _trend_adata()
         an = diff_exp_anova(a, condition_column="condition")
-        cr = diff_exp_limma_contrasts(a, condition_column="condition", contrasts={"c": ("B", "A")})
+        cr = diff_exp(a, condition_column="condition", contrasts={"c": ("B", "A")})
         for r in (an, cr["c"]):
             assert not any(isinstance(v, np.ndarray) for v in r.attrs.values())
             top = r.nsmallest(5, "fdr")
@@ -352,7 +310,7 @@ class TestTrendPrior:
         from inmoose import limma
 
         a = _trend_adata()
-        cr = diff_exp_limma_contrasts(
+        cr = diff_exp(
             a, condition_column="condition", contrasts={"BvA": ("B", "A"), "CvA": ("C", "A")}
         )
         an = diff_exp_anova(a, condition_column="condition")

@@ -7,22 +7,27 @@ only, and the diagnostics to check that the p-values of *your* design can be tru
 
 | Function | Question it answers | Backend |
 | --- | --- | --- |
-| [`diff_exp_limma`](#diff_exp_limma) | Two groups: is site *g* different between treatment and control? | complete matrix: inmoose (`lmFit → contrasts_fit → eBayes → topTable`); matrix with `NaN`: alphaPhos fit on observed values |
-| [`diff_exp_limma_contrasts`](#diff_exp_limma_contrasts) | Several named pairwise contrasts on **one** joint fit; fixed or random block | alphaPhos clean-room stack (`joint=True`, default) or an inmoose loop (`joint=False`) |
-| [`diff_exp_anova`](#diff_exp_anova) | Does the mean differ *anywhere* across K levels? (moderated F) | clean-room stack |
+| [`diff_exp`](#diff_exp) | Is site *g* different between treatment and control — for one contrast or several on **one** joint fit; fixed or random block | alphaPhos linear model (complete matrix) / fit on observed values (matrix with `NaN`) |
+| [`diff_exp_anova`](#diff_exp_anova) | Does the mean differ *anywhere* across K levels? (moderated F) | same |
 | [`anova_hits`](#diff_exp_anova) | Split an F-test table into `(hits, background)` for ORA | -- |
 | [`diff_exp_protein_adjusted`](#protein-adjustment) / [`adjust_for_protein`](#protein-adjustment) | Does the site change *beyond* its protein? | combines two fits |
 | [`on_off_detection`](#onoff-detection) | Which sites are *present in one group and absent in the other*? | counts + Fisher's exact test |
 | [`annotate_imputed_provenance`](#onoff-detection) | Which hits of an imputed analysis rest on imputed values? | counts |
-| [`diff_exp_limma_observed_only`](#diff_exp_limma_observed_only) | Two-group flow: on/off → strict completeness → impute → limma → provenance | inmoose |
 | [`p_value_diagnostics`](#diagnostics) | Does the p-value histogram of a result look healthy? | Storey π₀ |
 | [`calibration_check`](#diagnostics) | Does this test, on this design, keep its level when nothing differs? | label permutation by experimental unit |
 | [`methods_text`](#methods-paragraph) | The Methods paragraph for a result table | from the table's provenance |
 | [`design_matrix`](#design_matrix) | Typed `~ 0 + condition + covariates (+ block)` design with provenance | -- |
 
-`inmoose` + `patsy` come with `pip install "alphaPhos[stats]"` and are needed only for the
-two-group test on a complete matrix and for `joint=False`; everything else runs on
-numpy / scipy.
+Everything runs on numpy / scipy; no optional dependency is needed. (The `[stats]` extra,
+inmoose + patsy, is used by [`batch_correct_combat`](../preprocess/batch_correct.md) only.)
+
+**Changed in 0.25.2.** `diff_exp` replaces `diff_exp_limma` (two groups) and
+`diff_exp_limma_contrasts` (several contrasts); both old names still work, warn, and are
+removed in 0.27. `diff_exp_limma_observed_only` was removed: see
+[its replacement](#removed-diff_exp_limma_observed_only). The two-group test on a complete
+matrix no longer runs on inmoose; the numbers are the same (see Validation), except `se`,
+which is now the standard error of `log2fc` — the old column held inmoose's `lfcSE`, which is
+limma's unscaled standard deviation `sqrt(1/n₁ + 1/n₂)`.
 
 ## Scientific basis
 
@@ -81,10 +86,18 @@ correlation agrees to 1e-6 (`tests/unit/test_stats_observed.py`). The reference 
 the tests need no R. The implementation is clean-room: written from the published methods,
 compared with limma as a black box.
 
-*Against inmoose's limma port* on complete 2- and 3-group designs (synthetic, and 12,029
-complete sites of the EGF HeLa series), with the constant and the trended prior: `log2fc`
-identical, moderated t, prior `df0` / per-site `s0²` and F identical to ~1e-9 or better
-(`tests/unit/test_stats_moderated.py`, `test_stats_review.py`).
+*Against inmoose's limma port* (`lmFit → contrasts_fit → eBayes → topTable`, the backend of
+the two-group test up to 0.25) on the EGF HeLa series, 3 vs 3 in two batches
+(`docs/benchmark/inmoose_parity_egf.py`): two inputs (sites measured in all six samples;
+all sites of the imputed matrix), three designs (two groups; two groups + batch; a 4-level
+condition × batch factor with two contrasts on one fit), constant and trended prior. Over
+all 12 fits the largest relative difference was 0 for `log2fc` and `ave_expr`, 2e-13 for
+`se` and `t_stat`, 9e-13 for `p_value`, 5e-13 for `fdr` and 6e-10 for `B`; the sites at FDR
+< 5 % were the same in every fit. On the plain two-group design the prior df of this data set
+is infinite (the residual variances vary no more than sampling explains); inmoose's `eBayes`
+fails there with `KeyError: -2`, and its `squeezeVar` gives the same prior as alphaPhos
+(prior variance to 6e-15). The unit tests repeat the comparison on synthetic 2- and 3-group
+designs (`tests/unit/test_stats_moderated.py`, `test_stats_review.py`).
 
 *Null calibration with missing values* (simulation,
 `docs/benchmark/calibration_benchmark.py de-sim`): 10 × 6,000 sites whose variance falls
@@ -168,8 +181,7 @@ python docs/benchmark/calibration_benchmark.py null-splits cohort.h5ad out.json 
 One deliberate difference to inmoose: the **F p-value** follows limma,
 `pf(F, rank(C), df_prior + df_residual)`. inmoose 0.9.1's `classifyTestsF` returns
 `df2 = inf` and therefore reports the chi-square limit, which is anti-conservative
-(Δp up to 0.05 on the test data). This is why `joint=True` is the default for multi-contrast
-work and why `diff_exp_anova` does not use inmoose.
+(Δp up to 0.05 on the test data).
 
 ## Conventions shared by all functions
 
@@ -177,7 +189,7 @@ work and why `diff_exp_anova` does not use inmoose.
   `"intensity_log2"`, `None` = `.X`) must be **log-scale** (median < 30 is enforced).
   `NaN` marks a value that was not measured; no filtering or imputation is required first.
   A sparse matrix and `±inf` are refused with a message (a sparse 0 is not a measurement).
-- **Levels are compared as strings**; `comparison=("2", "1")` works on an integer-coded
+- **Levels are compared as strings**; `contrasts=("2", "1")` works on an integer-coded
   `obs` column. Special characters (`EGF+`, `1uM`, `KO/WT`, spaces) are fine: levels are
   sanitised to identifiers internally (`x_1uM`, `KO_WT`), your original labels are what you
   get back in `result.attrs`.
@@ -203,67 +215,71 @@ work and why `diff_exp_anova` does not use inmoose.
   the tested ones, a line is logged, and the methods paragraph states it. It is `None` when
   no tested value was imputed.
 
-| Column | `diff_exp_limma` | `diff_exp_limma_contrasts(joint=True)` | `diff_exp_anova` |
-| --- | --- | --- | --- |
-| `log2fc`, `se`, `t_stat` | ✓ | ✓ | -- |
-| `p_value`, `fdr` (BH across tested sites) | ✓ | ✓ | ✓ |
-| `B` (log-odds) | complete matrix only | -- | -- |
-| `ave_expr` | ✓ | ✓ | -- |
-| `df_moderated`, `prior_variance` | with `NaN` in the matrix | ✓ | ✓ |
-| `df_residual` | with `NaN` in the matrix | with `NaN` or a random block | with `NaN` or a random block |
-| `n_observed_treatment`, `n_observed_control` | with `NaN` in the matrix | with `NaN` or a random block | -- |
-| `F`, `df_between` | -- | -- | ✓ |
-| `n_groups_observed` | -- | -- | with `NaN` or a random block |
+| Column | `diff_exp` | `diff_exp_anova` |
+| --- | --- | --- |
+| `log2fc`, `se` (standard error of `log2fc`), `t_stat` | ✓ | -- |
+| `p_value`, `fdr` (BH across tested sites) | ✓ | ✓ |
+| `B` (log-odds that the site changes, limma's `B`) | complete matrix, fixed or no block | -- |
+| `ave_expr` (mean over the samples in the fit) | ✓ | -- |
+| `df_moderated`, `prior_variance` | ✓ | ✓ |
+| `df_residual` | with `NaN` or a random block | with `NaN` or a random block |
+| `n_observed_treatment`, `n_observed_control` | with `NaN` or a random block | -- |
+| `F`, `df_between` | -- | ✓ |
+| `n_groups_observed` | -- | with `NaN` or a random block |
 
 `df_moderated` is `NaN` on rows that were not tested.
 
-## `diff_exp_limma`
+## `diff_exp`
 
 ```python
-ap.diff_exp_limma(adata, *, condition_column, comparison, covariates=None,
-                  layer="intensity_log2", advanced=None,
-                  missing="observed", min_obs_per_group=2) -> pd.DataFrame
+ap.diff_exp(adata, *, condition_column, contrasts, covariates=None,
+            block_column=None, block_model="fixed", block_correlation=None,
+            layer="intensity_log2", joint=True, missing="observed",
+            min_obs_per_group=2, advanced=None) -> pd.DataFrame | dict[str, pd.DataFrame]
 ```
 
 | Parameter | Default | What it does |
 | --- | --- | --- |
 | `condition_column` | *required* | `.obs` column with the group label. |
-| `comparison` | *required* | `(treatment, control)`. |
+| `contrasts` | *required* | `(treatment, control)` → **one table**; a list of such tuples → `{"trt_vs_ctrl": table, ...}`; a dict `{name: (treatment, control)}` → `{name: table}`. |
 | `covariates` | `None` | Extra `.obs` columns for the design (see conventions). |
+| `block_column`, `block_model`, `block_correlation` | `None`, `"fixed"`, `None` | Repeated measures; see below. |
 | `layer` | `"intensity_log2"` | Layer to test; `"intensity_log2_precombat"` for the batch-as-covariate path after ComBat. |
-| `advanced` | `None` | `trend` (bool, default **True**: limma-trend prior; `False` = constant prior), `robust` (**not available** — inmoose 0.9.1 lacks it; `True` raises `NotImplementedError`), `winsor_tail_p` (pair in [0, 0.5); only meaningful with `robust`). Type-checked. |
+| `joint` | `True` | `True`: one model over all samples and levels. `False`: each contrast on its own two groups. |
 | `missing` | `"observed"` | `"observed"`: fit every site on the samples in which it was observed. `"raise"`: refuse a matrix with `NaN`. |
-| `min_obs_per_group` | `2` | With missing values: observations a site needs in **both** groups to be tested. 1 is limma's behaviour. |
+| `min_obs_per_group` | `2` | With missing values: observations a site needs in **both** levels of a contrast to be tested. 1 is limma's behaviour. |
+| `advanced` | `None` | `trend` (bool, default **True**: limma-trend prior; `False` = constant prior); `robust` (**not implemented**; `True` raises `NotImplementedError`). Type-checked. |
 
 ```python
-res = ap.diff_exp_limma(adata, condition_column="condition", comparison=("EGF", "ctrl"))
+res = ap.diff_exp(adata, condition_column="condition", contrasts=("EGF", "ctrl"))
 tested = res.dropna(subset=["p_value"])
 sig = tested[tested["fdr"] < 0.05].sort_values("log2fc", key=abs, ascending=False)
 
 # with batch adjustment
-res = ap.diff_exp_limma(adata, condition_column="condition", comparison=("EGF", "ctrl"),
-                        covariates=["batch"])          # batch must be str/categorical
+res = ap.diff_exp(adata, condition_column="condition", contrasts=("EGF", "ctrl"),
+                  covariates=["batch"])          # batch must be str/categorical
+
+# several contrasts on one fit
+tables = ap.diff_exp(adata, condition_column="dose",
+                     contrasts=[("10nM", "0nM"), ("100nM", "0nM")])
+tables["100nM_vs_0nM"]
 ```
 
-## `diff_exp_limma_contrasts`
+**`joint`.** With `joint=True` (default) **one** linear model is fitted over all samples and
+all levels of `condition_column` (+ covariates, + block), and the EB prior (trended by
+default) is fitted once and shared by every contrast. The samples of levels that are not in
+a contrast still inform the residual variance, which is what limma recommends and gives
+more residual degrees of freedom — more power at 3 per group. The `log2fc` is the same
+either way. With `joint=False` each contrast is fitted on the samples of its two levels only
+(what `diff_exp_limma` did); use it when some level is clearly more variable than the others
+(another cell line, a failed batch), so that pooling its variance would be wrong. With
+missing values a contrast needs `min_obs_per_group` observations in each of its two levels;
+in the joint fit the variance is pooled over all levels in which the site passes.
 
-```python
-ap.diff_exp_limma_contrasts(adata, *, condition_column, contrasts, covariates=None,
-                            block_column=None, block_model="fixed", block_correlation=None,
-                            layer="intensity_log2", joint=True, advanced=None,
-                            missing="observed", min_obs_per_group=2) -> dict[str, pd.DataFrame]
-```
-
-`contrasts` is a list of `(treatment, control)` tuples (keys become `"trt_vs_ctrl"`) or a
-dict `{name: (treatment, control)}`.
-
-- `joint=True` (default): **one** linear model over all samples and levels
-  (+ covariates, + block), the EB prior (trended by default) fitted once and shared by every
-  contrast. Only `advanced={"trend": ...}` applies here; inmoose-only keys raise. With
-  missing values a contrast needs `min_obs_per_group` observations in each of its two
-  levels; the variance is pooled over all levels in which the site passes.
-- `joint=False`: loops `diff_exp_limma` on each two-group subset; all `advanced` keys apply;
-  `block_column` is not supported (encode it as a covariate).
+**Old names.** `diff_exp_limma(adata, condition_column=..., comparison=(t, c))` is
+`diff_exp(adata, condition_column=..., contrasts=(t, c), joint=False)`;
+`diff_exp_limma_contrasts(...)` is `diff_exp(...)` and always returns a dict. Both warn
+(`DeprecationWarning`) and are removed in 0.27.
 
 ### Repeated measures: `block_model`
 
@@ -299,7 +315,7 @@ Two guards protect the random block from designs it cannot handle:
 
 ```python
 # paired: before / after in the same patient
-res = ap.diff_exp_limma_contrasts(
+res = ap.diff_exp(
     adata, condition_column="condition",
     contrasts={"EGF5_vs_ctrl": ("EGF_5min", "ctrl"), "EGF30_vs_ctrl": ("EGF_30min", "ctrl")},
     block_column="replicate",
@@ -307,11 +323,11 @@ res = ap.diff_exp_limma_contrasts(
 res["EGF5_vs_ctrl"].attrs["prior_df"]    # shared EB prior
 
 # disease vs healthy, two tissue regions per patient
-res = ap.diff_exp_limma_contrasts(
-    adata, condition_column="disease", contrasts=[("HCM", "healthy")],
+res = ap.diff_exp(
+    adata, condition_column="disease", contrasts=("HCM", "healthy"),
     covariates=["region"], block_column="patient", block_model="random",
 )
-res["HCM_vs_healthy"].attrs["block_correlation"]
+res.attrs["block_correlation"]
 ```
 
 ## `diff_exp_anova`
@@ -340,7 +356,7 @@ ap.enrichment.pathway_enrichment(anova, direction="any", background=bg)
 ```
 
 Signed methods (`gsea`, `pathway_gsea`, `kinase_activity`) need a per-site direction —
-run `diff_exp_limma_contrasts` for those.
+run `diff_exp` for those.
 
 ## Protein adjustment
 
@@ -351,8 +367,8 @@ A phosphosite can change because its protein changes. `diff_exp_protein_adjusted
 ```python
 adjusted = ap.stats.diff_exp_protein_adjusted(
     adata_phospho, adata_protein,
-    condition_column="condition", contrasts=[("EGF", "ctrl")],
-)["EGF_vs_ctrl"]
+    condition_column="condition", contrasts=("EGF", "ctrl"),
+)   # one tuple -> one table; a list or dict -> {name: table}, as in diff_exp
 adjusted["regulation_class"].value_counts()
 ```
 
@@ -413,26 +429,31 @@ Detection is counted on measured values. Cells that an imputer filled (marked in
 `layers["is_imputed"]`) do not count, so the table is the same before and after an in-place
 imputation; `provenance["n_imputed_values_not_counted"]` says how many were set aside.
 
-`annotate_imputed_provenance(limma_result, adata_pre_imputation, ...)` flags the hits of an
+`annotate_imputed_provenance(result, adata_pre_imputation, ...)` flags the hits of an
 impute-then-test analysis that rest on imputed values (`imputed_driven`).
 
-## `diff_exp_limma_observed_only`
+Detection and the test go side by side, on the same unimputed matrix:
 
 ```python
-ap.diff_exp_limma_observed_only(adata, *, condition_column, comparison,
-    min_observed_per_group=3, covariates=None, layer="intensity_log2",
-    imputer=None, imputer_kwargs=None, limma_advanced=None) -> (limma_result, on_off_table)
+on_off = ap.on_off_detection(adata, condition_column="condition",
+                             comparison=("EGF", "ctrl"), min_observed_per_group=3)
+res = ap.diff_exp(adata, condition_column="condition", contrasts=("EGF", "ctrl"),
+                  min_obs_per_group=3)
+# res keeps every site; the untested ones (NaN p_value) are the on/off sites of `on_off`
 ```
 
-The two-group flow of earlier versions: on/off table → keep `call == "both"` → optionally
-impute that subset in the tested `layer` (`"hybrid"`, `"knn"`; default `None` since 0.25.1)
-→ `diff_exp_limma` → `annotate_imputed_provenance`. `layer=None` cannot be combined with an
-imputer.
+## Removed: `diff_exp_limma_observed_only`
 
-Since `diff_exp_limma` now tests on the observed values, the imputation step is no longer
-needed for the test, and in simulation `imputer="hybrid"` (the default up to 0.25.0) did
-harm in both directions (`observed_only_hybrid` against `observed_only_None`, the same sites without
-imputation, in the output of the simulation under [Validation](#validation)):
+Removed in 0.25.2. It ran: on/off table → keep `call == "both"` → optionally impute that subset
+(`imputer="hybrid"` / `"knn"`; `None` by default since 0.25.1) → two-group test →
+`annotate_imputed_provenance`, and returned `(result, on_off)`. Without an imputer that is
+the two calls above (with `joint=False` for more than two levels, to test the pair alone).
+
+The imputing variant is not offered any more: since the test runs on the observed values,
+the imputation step is not needed, and in simulation `imputer="hybrid"` (the default up to
+0.25.0) did harm in both directions (`observed_only_hybrid` against `observed_only_None`,
+the same sites without imputation, in the output of the simulation under
+[Validation](#validation)):
 
 - where both groups lose values by the same rule, it made the test conservative (2.8-4.8 %
   instead of 4.7-5.1 % of the unchanged sites at p < 0.05) and found 14-34 % fewer true
@@ -441,9 +462,8 @@ imputation, in the output of the simulation under [Validation](#validation)):
   values into a difference: at 40 vs 40, 18.5 % of the unchanged sites at p < 0.05 and 52 % of the hits false,
   against 6.6 % and 7.9 % without imputation.
 
-The default is therefore `imputer=None` since 0.25.1; pass `imputer="hybrid"` to reproduce
-an analysis made with an earlier version. `ap.on_off_detection` + `ap.diff_exp_limma` on the
-unimputed matrix is the recommended flow.
+To reproduce an analysis made with the imputing variant, run its steps explicitly:
+`ap.on_off_detection`, keep `call == "both"`, `ap.impute_hybrid`, `ap.diff_exp`.
 
 ## Diagnostics
 
@@ -542,10 +562,11 @@ See [`batch_correct_combat`](../preprocess/batch_correct.md#double-correct-guard
   low values earlier than the other, the level rises with the group size (see Validation).
   In both cases a fold change between a fully observed and a mostly censored group is
   underestimated. Treat those sites as detection results.
-- **inmoose 0.9.1 degenerate-variance bug**: when residual variance is identical across
-  sites (synthetic data), `eBayes` fails with `df_prior = inf`; alphaPhos translates the
-  raw `KeyError` into a message. Real data does not hit this.
-- **inmoose F p-value** is anti-conservative (see Validation); alphaPhos never uses it.
+- **Infinite prior df.** When the residual variances vary no more than sampling explains,
+  the prior df is infinite and every site is tested with the prior variance (a Gaussian
+  moderated t). This happens on real data: the EGF HeLa two-group design does it. limma
+  handles it the same way; inmoose 0.9.1's `eBayes` failed on it, which up to 0.25 made the
+  two-group test on such data raise.
 - **`robust=True` is not available** on any path (the Phipson 2016 robust prior is not
   implemented); it raises rather than silently running the plain estimator.
 - **Unequal within-group variances.** limma pools the variance across groups. On the EGF
@@ -577,5 +598,5 @@ See [`batch_correct_combat`](../preprocess/batch_correct.md#double-correct-guard
 - Storey 2002. *A direct approach to false discovery rates.* J R Stat Soc B 64:479–498.
 - Benjamini & Hochberg 1995. *Controlling the false discovery rate: a practical and powerful
   approach to multiple testing.* J R Stat Soc B 57:289–300.
-- Behdenna et al. 2020 / inmoose — Python port of limma + ComBat used for the two-group path
-  on complete matrices.
+- Behdenna et al. 2020 / inmoose — Python port of limma + ComBat; the two-group path on
+  complete matrices up to 0.25, and the reference of the parity checks since.
