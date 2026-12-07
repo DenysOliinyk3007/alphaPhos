@@ -291,7 +291,7 @@ def prediction_matrix_from_adata(
     sites: Sequence[str] | pd.Index | None = None,
     min_top_sites: int = DEFAULT_MIN_TOP_SITES,
 ) -> pd.DataFrame:
-    """Build the ``build_signalome`` input from :func:`alphaphos.score_kinases` output.
+    """Build the ``build_signalome`` input from :func:`alphaphos.kinase.score_kinases` output.
 
     Returns a (sites x kinases) DataFrame on a [0, 1] scale: the Yaffe
     **percentile / 100** (default) -- the per-site ranking metric that is
@@ -306,7 +306,7 @@ def prediction_matrix_from_adata(
     Parameters
     ----------
     adata
-        AnnData after :func:`alphaphos.score_kinases` (varm
+        AnnData after :func:`alphaphos.kinase.score_kinases` (varm
         ``<prefix>_<metric>_<pool>`` present).
     pool
         ``"ser_thr"`` (default) or ``"tyrosine"``.
@@ -324,7 +324,7 @@ def prediction_matrix_from_adata(
     if key not in adata.varm:
         raise KeyError(
             f"adata.varm[{key!r}] not found (have {sorted(adata.varm.keys())}); run "
-            "alphaphos.score_kinases(adata) first."
+            "alphaphos.kinase.score_kinases(adata) first."
         )
     mat = adata.varm[key]
     if not isinstance(mat, pd.DataFrame):

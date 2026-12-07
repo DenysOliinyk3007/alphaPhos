@@ -121,7 +121,7 @@ available as a single call, [`build_signalome`](#build_signalome).
 
 ```python
 matrix = ap.signalome.prediction_matrix_from_adata(
-    adata,                             # after ap.score_kinases(adata)
+    adata,                             # after ap.kinase.score_kinases(adata)
     pool="ser_thr",                    # or "tyrosine"
     metric="percentile",               # Yaffe percentile / 100 -> [0, 1]; "score" = raw log2 (not recommended)
     sites=None,                        # optional subset, e.g. significant sites of a contrast
@@ -204,7 +204,7 @@ adata = ap.collapse_sites(psm_df, condition_df=cond)
 adata = ap.filter_by_completeness(adata, min_valid_frac=2/3)
 adata = ap.impute_hybrid(adata)
 adata = ap.add_kinase_windows(adata, fasta_path="resources/fastas/human.fasta")
-ap.score_kinases(adata)  # populates adata.varm["kinase_percentile_ser_thr"] (+ raw scores)
+ap.kinase.score_kinases(adata)  # populates adata.varm["kinase_percentile_ser_thr"] (+ raw scores)
 
 # Restrict to the regulated sites and the kinases that have confident substrates among them.
 res = ap.diff_exp_limma_observed_only(adata, condition_column="condition", comparison=("EGF", "ctrl"))[0]

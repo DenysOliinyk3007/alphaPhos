@@ -17,6 +17,26 @@ estimated from all features (a constant ``s0^2``, or a per-feature ``s0_g^2``
 along the trend), giving more powerful t / F tests on small-sample designs
 where individual per-feature variance estimates are noisy.
 
+**Unequal residual degrees of freedom.**  When features are fitted on their
+observed values only (:mod:`alphaphos.stats.linear_model_observed`), every
+feature has its own residual df.  :func:`fit_f_dist` and
+:func:`moderate_variance` therefore accept a per-feature df vector, and
+:func:`fit_f_dist` offers two estimators of the prior:
+
+* ``method="moments"`` -- Smyth 2004's moment estimator with feature-specific
+  df (section 6.2 of the paper).  Reproduces R limma's ``eBayes(legacy=TRUE)``
+  to ~1e-10 (``tests/unit/test_stats_observed.py``).  Every feature gets the
+  same weight, so features with one or two residual df -- whose log-variance
+  is extremely noisy -- degrade the estimate.
+* ``method="ml"`` -- a likelihood estimator: the prior scale is a
+  precision-weighted moment fit on the log-variances (weights
+  ``1 / (trigamma(df_g / 2) + trigamma(df0 / 2))``), and the prior df
+  maximises the profile likelihood of the scaled-F marginal
+  ``s_g^2 ~ s0_g^2 * F(df_g, df0)``.  Low-df features are down-weighted by
+  their own sampling variance.  Same idea as the estimator limma (>= 3.62)
+  switches to when the df are unequal, but an independent implementation, so
+  agreement with limma there is close, not exact.
+
 Consumed by :mod:`alphaphos.stats.linear_model`, which layers moderation on
 top of a QR-based multi-contrast fit.
 """
@@ -27,9 +47,18 @@ import logging
 from dataclasses import dataclass
 
 import numpy as np
-from scipy.special import digamma, polygamma
+from scipy.special import digamma, gammaln, polygamma
 
 logger = logging.getLogger(__name__)
+
+PRIOR_METHODS = ("moments", "ml")
+
+# Search range of the likelihood estimator for the prior df.  An optimum at the
+# upper end means the variances are indistinguishable from one common value
+# (degenerate prior, df0 = inf).
+_ML_DF0_MIN = 0.05
+_ML_DF0_MAX = 1e5
+_ML_GRID_SIZE = 41
 
 
 @dataclass(frozen=True)
@@ -54,43 +83,55 @@ class EmpiricalBayesPrior:
         filtering).
     trend : bool
         Whether ``prior_variance`` follows a covariate trend.
+    method : str
+        Estimator that produced the prior: ``"moments"`` or ``"ml"``.
     """
 
     prior_variance: float | np.ndarray
     prior_df: float
     n_features_used: int
     trend: bool = False
+    method: str = "moments"
 
 
 def fit_f_dist(
     variances: np.ndarray,
     *,
-    residual_df: float,
+    residual_df: float | np.ndarray,
     covariate: np.ndarray | None = None,
+    method: str = "moments",
 ) -> EmpiricalBayesPrior:
-    """Estimate the scaled-F prior via method-of-moments on log-variances.
+    """Estimate the scaled-F prior of the residual variances.
 
     Smyth 2004 models the residual sample variances as scaled-F variates::
 
-        s_g^2 ~ s0^2 * F(df_residual, df0)
+        s_g^2 ~ s0^2 * F(df_residual_g, df0)
 
     Working in log space, with ``z_g = log(s_g^2)`` and ``e_g = z_g -
-    digamma(df_residual/2) + log(df_residual/2)``, the mean and variance of
-    ``e_g`` yield the two moment equations that identify ``s0^2`` and ``df0``.
+    digamma(df_g/2) + log(df_g/2)``, the mean and variance of ``e_g`` yield
+    the two moment equations that identify ``s0^2`` and ``df0``.
 
     Parameters
     ----------
     variances : ndarray
         Per-feature residual variances (``sigma^2_g``); shape ``(n_features,)``.
-    residual_df : float
-        Residual degrees of freedom shared across features (``n_samples -
-        n_coefficients`` for a standard linear model).
+    residual_df : float or ndarray
+        Residual degrees of freedom.  A scalar when shared across features
+        (complete data); an array of shape ``(n_features,)`` when features
+        were fitted on different numbers of observations.  Features with
+        ``df <= 0`` carry no variance information: they are left out of the
+        fit and, with a covariate, still get a prior scale from the trend.
     covariate : ndarray, optional
         Per-feature covariate (limma: ``Amean``, the average log-intensity).
         When given, ``mean(e_g)`` is replaced by a natural cubic spline fit of
         ``e`` on the covariate (limma's ``fitFDist(covariate=)``: spline df =
         ``1 + (n>=3) + (n>=6) + (n>=30)``, knots at quantiles) and the prior
         scale becomes per-feature -- this is *limma-trend*.
+    method : {"moments", "ml"}
+        ``"moments"`` (default) is Smyth 2004's unweighted moment estimator.
+        ``"ml"`` weights every feature by the precision of its log-variance
+        and estimates ``df0`` by profile maximum likelihood; prefer it when
+        the residual df differ between features (see the module docstring).
 
     Returns
     -------
@@ -112,10 +153,23 @@ def fit_f_dist(
     variances = np.asarray(variances, dtype=np.float64)
     if variances.ndim != 1:
         raise ValueError(f"variances must be 1-D; got shape {variances.shape}")
-    if not np.isfinite(residual_df) or residual_df <= 0:
-        raise ValueError(f"residual_df must be finite and > 0 for fit_f_dist; got {residual_df!r}")
-    df1 = float(residual_df)
+    if method not in PRIOR_METHODS:
+        raise ValueError(f"method must be one of {PRIOR_METHODS}; got {method!r}")
     n = variances.size
+
+    df_arr = np.asarray(residual_df, dtype=np.float64)
+    if df_arr.ndim == 0:
+        if not np.isfinite(df_arr) or df_arr <= 0:
+            raise ValueError(
+                f"residual_df must be finite and > 0 for fit_f_dist; got {residual_df!r}"
+            )
+        df1_all = np.full(n, float(df_arr))
+    else:
+        if df_arr.shape != variances.shape:
+            raise ValueError(
+                f"residual_df shape {df_arr.shape} must match variances shape {variances.shape}"
+            )
+        df1_all = df_arr
 
     cov = None
     if covariate is not None:
@@ -136,17 +190,18 @@ def fit_f_dist(
             else:
                 cov = np.sign(cov)
 
-    ok = np.isfinite(variances) & (variances > -1e-15)
+    ok = np.isfinite(variances) & (variances > -1e-15) & np.isfinite(df1_all) & (df1_all > 1e-15)
     n_used = int(ok.sum())
     if n_used == 0:
         return EmpiricalBayesPrior(
-            prior_variance=float("nan"), prior_df=float("nan"), n_features_used=0
+            prior_variance=float("nan"), prior_df=float("nan"), n_features_used=0, method=method
         )
     if n_used == 1:
         return EmpiricalBayesPrior(
-            prior_variance=float(variances[ok][0]), prior_df=0.0, n_features_used=1
+            prior_variance=float(variances[ok][0]), prior_df=0.0, n_features_used=1, method=method
         )
     v = variances[ok]
+    df1 = df1_all[ok]
 
     # Spline df for the trend; fall back to the constant prior when the
     # covariate cannot support a trend (limma).
@@ -155,16 +210,22 @@ def fit_f_dist(
         spline_df = 1 + (n_used >= 3) + (n_used >= 6) + (n_used >= 30)
         spline_df = min(spline_df, int(np.unique(cov[ok]).size))
         if spline_df < 2:
-            out = fit_f_dist(v, residual_df=df1)
+            out = fit_f_dist(v, residual_df=df1, method=method)
             return EmpiricalBayesPrior(
                 prior_variance=np.full(n, float(out.prior_variance)),
                 prior_df=out.prior_df,
                 n_features_used=out.n_features_used,
                 trend=True,
+                method=method,
             )
 
     # Zero variances: offset away from zero instead of dropping (limma).
+    # A constant feature rarely has a residual variance of exactly 0: rounding
+    # leaves ~1e-30.  Such values are zero for every purpose here; left as
+    # they are, a majority of them sets the prior scale to rounding noise and
+    # a constant feature then tests as p ~ 1e-13.
     v = np.maximum(v, 0.0)
+    v = np.where(v <= 1e-20 * float(v.max()), 0.0, v)
     m = float(np.median(v))
     if m == 0.0:
         logger.warning(
@@ -179,76 +240,96 @@ def fit_f_dist(
     z = np.log(v)
     e = z - digamma(df1 / 2.0) + np.log(df1 / 2.0)
 
-    e_mean_all: float | np.ndarray
-    if cov is None:
-        e_mean_used = float(np.mean(e))
-        e_var = float(np.sum((e - e_mean_used) ** 2) / (n_used - 1))
-        e_mean_all = e_mean_used
-    else:
+    basis: np.ndarray | None = None
+    basis_all: np.ndarray | None = None
+    if cov is not None:
         knots = _spline_knots(cov[ok], spline_df)
         basis = _natural_spline_basis(cov[ok], knots)
-        coef, *_ = np.linalg.lstsq(basis, e, rcond=None)
-        fitted = basis @ coef
-        rank = int(np.linalg.matrix_rank(basis))
-        e_var = float(np.sum((e - fitted) ** 2) / (n_used - rank))
-        # Predict the trend for every feature (also the ones excluded above).
-        e_mean_all = _natural_spline_basis(cov, knots) @ coef
+        # The trend is predicted for every feature, also the excluded ones.
+        basis_all = _natural_spline_basis(cov, knots)
 
-    # Subtract the intrinsic sampling variance of e (trigamma(df1/2)).
-    e_var -= float(polygamma(1, df1 / 2.0))
-
-    if e_var > 0.0:
-        df0 = 2.0 * _trigamma_inverse(e_var)
-        s0_sq = np.exp(e_mean_all + digamma(df0 / 2.0) - np.log(df0 / 2.0))
+    e_mean_all: float | np.ndarray
+    if method == "ml":
+        df0, e_mean_all = _fit_prior_ml(v, df1, e, basis, basis_all)
+        if np.isfinite(df0):
+            s0_sq = np.exp(e_mean_all + digamma(df0 / 2.0) - np.log(df0 / 2.0))
+        else:
+            s0_sq = np.exp(e_mean_all)
     else:
-        # Degenerate: no room for shrinkage.
-        df0 = float("inf")
-        s0_sq = float(np.mean(v)) if cov is None else np.exp(e_mean_all)
+        if basis is None:
+            e_mean_used = float(np.mean(e))
+            e_var = float(np.sum((e - e_mean_used) ** 2) / (n_used - 1))
+            e_mean_all = e_mean_used
+        else:
+            coef, *_ = np.linalg.lstsq(basis, e, rcond=None)
+            fitted = basis @ coef
+            rank = int(np.linalg.matrix_rank(basis))
+            e_var = float(np.sum((e - fitted) ** 2) / (n_used - rank))
+            e_mean_all = basis_all @ coef
+
+        # Subtract the intrinsic sampling variance of e (trigamma(df/2)).
+        e_var -= float(np.mean(polygamma(1, df1 / 2.0)))
+
+        if e_var > 0.0:
+            df0 = 2.0 * _trigamma_inverse(e_var)
+            s0_sq = np.exp(e_mean_all + digamma(df0 / 2.0) - np.log(df0 / 2.0))
+        else:
+            # Degenerate: no room for shrinkage.
+            df0 = float("inf")
+            s0_sq = float(np.mean(v)) if cov is None else np.exp(e_mean_all)
 
     if cov is None:
         return EmpiricalBayesPrior(
-            prior_variance=float(s0_sq), prior_df=float(df0), n_features_used=n_used
+            prior_variance=float(s0_sq),
+            prior_df=float(df0),
+            n_features_used=n_used,
+            method=method,
         )
     return EmpiricalBayesPrior(
         prior_variance=np.asarray(s0_sq, dtype=np.float64),
         prior_df=float(df0),
         n_features_used=n_used,
         trend=True,
+        method=method,
     )
 
 
 def moderate_variance(
     variances: np.ndarray,
     *,
-    residual_df: float,
+    residual_df: float | np.ndarray,
     prior: EmpiricalBayesPrior,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Apply Smyth 2004 shrinkage to per-feature variances (limma ``squeezeVar``).
 
-    ``sigma^2_moderated_g = (df0 * s0_g^2 + df_residual * sigma^2_g) /
-    (df0 + df_residual)``, with degrees of freedom
-    ``df_moderated_g = df0 + df_residual``.  ``s0_g^2`` is the constant prior
-    or, for a trended prior, that feature's value on the trend.
+    ``sigma^2_moderated_g = (df0 * s0_g^2 + df_g * sigma^2_g) / (df0 + df_g)``,
+    with degrees of freedom ``df_moderated_g = df0 + df_g``.  ``s0_g^2`` is
+    the constant prior or, for a trended prior, that feature's value on the
+    trend.
 
     Parameters
     ----------
     variances : ndarray
         Per-feature residual variances; shape ``(n_features,)``.
-    residual_df : float
-        Residual degrees of freedom for each feature (shared).
+    residual_df : float or ndarray
+        Residual degrees of freedom: one value shared by all features, or one
+        per feature.  A feature with ``df <= 0`` (or a non-finite variance)
+        contributes no variance information of its own: its moderated
+        variance is the prior variance and its moderated df the prior df.
     prior : EmpiricalBayesPrior
         The output of :func:`fit_f_dist`.
 
     Returns
     -------
     (moderated_variances, moderated_df) : tuple of ndarray
-        Both shape ``(n_features,)``.  ``moderated_df`` is a constant
-        vector equal to ``df0 + residual_df`` unless ``df0`` is infinite,
-        in which case it is ``inf`` (Gaussian moderated statistic, no
-        Student t correction needed).
+        Both shape ``(n_features,)``.  ``moderated_df`` is ``df0 + df_g``
+        unless ``df0`` is infinite, in which case it is ``inf`` (Gaussian
+        moderated statistic, no Student t correction needed).  With
+        per-feature ``df_g`` it is capped at the pooled residual df
+        ``sum(df_g)``, as in limma -- also for an infinite ``df0``, where the
+        cap is then the moderated df of every feature.
     """
     variances = np.asarray(variances, dtype=np.float64)
-    df_res = float(residual_df)
     df0 = float(prior.prior_df)
     s0_sq = np.asarray(prior.prior_variance, dtype=np.float64)
     if s0_sq.ndim == 1 and s0_sq.shape != variances.shape:
@@ -256,16 +337,140 @@ def moderate_variance(
             f"trended prior has {s0_sq.size} entries but {variances.size} variances were given"
         )
 
+    df_arr = np.asarray(residual_df, dtype=np.float64)
+    if df_arr.ndim == 0:
+        df_res = np.full(variances.shape, float(df_arr))
+        per_feature_df = False
+    else:
+        if df_arr.shape != variances.shape:
+            raise ValueError(
+                f"residual_df shape {df_arr.shape} must match variances shape {variances.shape}"
+            )
+        df_res = df_arr
+        per_feature_df = True
+
     if not np.isfinite(df0):
         # Degenerate prior -> all features shrink to s0^2, df is Gaussian.
         moderated = np.broadcast_to(s0_sq, variances.shape).astype(np.float64).copy()
-        df_mod = np.full_like(variances, float("inf"), dtype=np.float64)
+        df_cap = float("inf")
+        if per_feature_df:
+            # limma: never more df than the data set holds in total.
+            informative = np.isfinite(variances) & np.isfinite(df_res) & (df_res > 0)
+            pooled = float(df_res[informative].sum())
+            df_cap = pooled if pooled > 0 else float("inf")
+        df_mod = np.full_like(variances, df_cap, dtype=np.float64)
         return moderated, df_mod
 
-    # Standard limma moderation.
-    moderated = (df0 * s0_sq + df_res * variances) / (df0 + df_res)
-    df_mod = np.full_like(variances, df0 + df_res, dtype=np.float64)
+    if not per_feature_df:
+        # Standard limma moderation with a shared residual df.
+        moderated = (df0 * s0_sq + df_res * variances) / (df0 + df_res)
+        df_mod = np.full_like(variances, df0 + float(df_arr), dtype=np.float64)
+        return moderated, df_mod
+
+    # Per-feature df: a feature without residual df takes the prior alone.
+    informative = np.isfinite(variances) & np.isfinite(df_res) & (df_res > 0)
+    d = np.where(informative, df_res, 0.0)
+    v = np.where(informative, variances, 0.0)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        moderated = (df0 * s0_sq + d * v) / (df0 + d)
+    df_mod = np.minimum(df0 + d, float(d.sum()))
+    # df0 == 0 and no residual df: nothing is known about the variance.
+    df_mod = np.where(df0 + d > 0, df_mod, np.nan)
     return moderated, df_mod
+
+
+# ---------------------------------------------------------------------------
+# Likelihood estimator of the prior (unequal residual df)
+# ---------------------------------------------------------------------------
+
+
+def _scaled_f_loglik(v: np.ndarray, log_scale: np.ndarray, df1: np.ndarray, df0: float) -> float:
+    """Log-likelihood of ``v_g ~ exp(log_scale_g) * F(df1_g, df0)``, summed over features."""
+    log_u = np.log(v) - log_scale
+    if not np.isfinite(df0):
+        # df0 -> inf: v_g / scale_g ~ chi^2_{df1} / df1.
+        half = df1 / 2.0
+        ll = half * np.log(half) - gammaln(half) + (half - 1.0) * log_u - half * np.exp(log_u)
+    else:
+        half1 = df1 / 2.0
+        half0 = df0 / 2.0
+        ll = (
+            gammaln(half1 + half0)
+            - gammaln(half1)
+            - gammaln(half0)
+            + half1 * (np.log(df1) - np.log(df0))
+            + (half1 - 1.0) * log_u
+            - (half1 + half0) * np.log1p(df1 * np.exp(log_u) / df0)
+        )
+    # Jacobian of u = v / scale.
+    return float(np.sum(ll - log_scale))
+
+
+def _weighted_trend(
+    e: np.ndarray,
+    weights: np.ndarray,
+    basis: np.ndarray | None,
+) -> tuple[np.ndarray | None, np.ndarray | float]:
+    """Precision-weighted fit of ``e`` on the trend basis (or its weighted mean)."""
+    if basis is None:
+        return None, float(np.sum(weights * e) / np.sum(weights))
+    sw = np.sqrt(weights)
+    coef, *_ = np.linalg.lstsq(basis * sw[:, None], e * sw, rcond=None)
+    return coef, basis @ coef
+
+
+def _fit_prior_ml(
+    v: np.ndarray,
+    df1: np.ndarray,
+    e: np.ndarray,
+    basis: np.ndarray | None,
+    basis_all: np.ndarray | None,
+) -> tuple[float, float | np.ndarray]:
+    """Weighted-moment scale + profile-likelihood prior df.
+
+    For a candidate ``df0`` the bias-corrected log-variances ``e_g`` have mean
+    ``log s0_g^2 - digamma(df0/2) + log(df0/2)`` and variance
+    ``trigamma(df1_g/2) + trigamma(df0/2)``, so the scale (constant or trend)
+    is their precision-weighted fit.  ``df0`` maximises the scaled-F
+    likelihood along that profile.
+
+    Returns ``(df0, e_mean)`` where ``e_mean`` is the fitted mean of ``e``
+    for *every* feature (scalar for the constant prior).
+    """
+    from scipy.optimize import minimize_scalar
+
+    tri1 = polygamma(1, df1 / 2.0)
+
+    def profile(df0: float) -> tuple[float, np.ndarray | None, np.ndarray | float]:
+        tri0 = float(polygamma(1, df0 / 2.0)) if np.isfinite(df0) else 0.0
+        coef, fitted = _weighted_trend(e, 1.0 / (tri1 + tri0), basis)
+        shift = digamma(df0 / 2.0) - np.log(df0 / 2.0) if np.isfinite(df0) else 0.0
+        log_scale = np.broadcast_to(np.asarray(fitted, dtype=np.float64) + shift, v.shape)
+        return _scaled_f_loglik(v, log_scale, df1, df0), coef, fitted
+
+    grid = np.linspace(np.log(_ML_DF0_MIN), np.log(_ML_DF0_MAX), _ML_GRID_SIZE)
+    ll_grid = np.array([profile(float(np.exp(t)))[0] for t in grid])
+    best = int(np.argmax(ll_grid))
+    # The degenerate limit is a legitimate optimum: compare against it directly.
+    ll_inf, coef_inf, fitted_inf = profile(float("inf"))
+    if best == grid.size - 1 or ll_inf >= ll_grid[best]:
+        df0 = float("inf")
+        coef, fitted = coef_inf, fitted_inf
+    else:
+        lo = grid[max(best - 1, 0)]
+        hi = grid[min(best + 1, grid.size - 1)]
+        opt = minimize_scalar(
+            lambda t: -profile(float(np.exp(t)))[0],
+            bounds=(lo, hi),
+            method="bounded",
+            options={"xatol": 1e-8},
+        )
+        df0 = float(np.exp(opt.x))
+        _, coef, fitted = profile(df0)
+
+    if basis is None or basis_all is None or coef is None:
+        return df0, float(fitted)
+    return df0, basis_all @ coef
 
 
 # ---------------------------------------------------------------------------
@@ -286,9 +491,13 @@ def _spline_knots(x: np.ndarray, spline_df: int) -> np.ndarray:
         if n_interior > 0
         else np.empty(0)
     )
-    return np.concatenate(
+    knots = np.concatenate(
         ([float(np.min(x))], np.asarray(interior, dtype=float), [float(np.max(x))])
     )
+    # A covariate with many ties can put an interior knot on a boundary, or two
+    # interior knots on one value.  A repeated knot divides by zero in the
+    # basis; without it the spline simply has one dimension less.
+    return np.unique(knots)
 
 
 def _natural_spline_basis(x: np.ndarray, knots: np.ndarray) -> np.ndarray:

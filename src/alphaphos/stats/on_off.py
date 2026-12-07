@@ -11,15 +11,20 @@ Three tools, composable + also wrapped in one call:
 
 - :func:`on_off_detection` -- report per-feature detection call
   (``on_in_treatment``, ``on_in_control``, ``both``, ``absent``) with the
-  raw counts.  No p-values; on/off is a **detection** result, not a
-  statistical test.
+  raw counts.  The call is a count rule; next to it, Fisher's exact test of
+  "detected / not detected" by group says whether the pattern could be
+  chance (``detection_p_value``, ``detection_fdr``).  With 3 vs 3 samples it
+  cannot be significant -- the smallest attainable p-value is 0.1 -- which
+  is the honest answer for such a design.
 - :func:`annotate_imputed_provenance` -- add per-hit observation counts
   and an ``imputed_driven`` flag to an existing ``diff_exp_limma``
   result.  Users then either filter or clearly mark those rows.
 - :func:`diff_exp_limma_observed_only` -- headline convenience: on/off
   detect + strict per-group completeness filter + hybrid impute (which
   now only fills sparse cells, not whole groups) + limma + provenance.
-  Returns ``(limma_result, on_off_table)``.
+  Returns ``(limma_result, on_off_table)``.  ``imputer=None`` leaves out the
+  imputation altogether: the remaining gaps stay missing and every site is
+  fitted on its observed values.
 
 The pattern matches the community convention (MSstats, Perseus's
 present/absent call, DEqMS) of separating **detection** (feature seen
@@ -34,8 +39,9 @@ from typing import TYPE_CHECKING, Literal
 
 import numpy as np
 import pandas as pd
+from scipy import stats
 
-from alphaphos.constants import LAYER_INTENSITY_LOG2
+from alphaphos.constants import LAYER_INTENSITY_LOG2, LAYER_IS_IMPUTED
 
 if TYPE_CHECKING:
     import anndata as ad
@@ -95,11 +101,45 @@ def on_off_detection(
         - ``n_observed_treatment`` : int
         - ``n_observed_control`` : int
         - ``call`` : one of ``{"both", "on_in_treatment", "on_in_control", "absent"}``
+        - ``detection_p_value`` : two-sided Fisher exact test that the
+          detection rate differs between the groups
+        - ``detection_fdr`` : Benjamini-Hochberg over the features that are
+          detected in some but not all samples.  A feature seen in every
+          sample or in none cannot differ in detection (p = 1); leaving it
+          out of the correction is valid because the test is conditional on
+          the number of detections, and it keeps thousands of complete
+          features from hiding the few informative ones.
 
-        ``.attrs["provenance"]`` records the contrast and threshold used.
+        ``.attrs["provenance"]`` records the contrast and threshold used,
+        ``n_detection_tests`` (size of the corrected family) and
+        ``min_attainable_detection_p``: the p-value of "detected in every
+        treatment sample, in no control sample".  If that is above your
+        threshold, the design cannot support any detection call.
+
+    Notes
+    -----
+    Detection is counted on measured values.  Values that an alphaPhos
+    imputer filled in (marked in ``layers["is_imputed"]``) are not counted,
+    so the table is the same before and after an in-place imputation;
+    ``provenance["n_imputed_values_not_counted"]`` says how many there were.
+
+    Fisher's test treats the samples as independent.  With several samples
+    per patient / animal it overstates the evidence; keep one sample per unit
+    or read the calls as descriptive.
+
+    The test is about detection, not abundance: it says a site is seen more
+    often in one group.  If one group was measured less deeply as a whole
+    (less input, a worse run), many sites differ in detection for that reason
+    alone -- compare the number of identified sites per sample first.
     """
-    treatment, control = comparison
+    # Levels are compared as strings, as in diff_exp_limma.
+    treatment, control = str(comparison[0]), str(comparison[1])
     _validate_contrast(adata, condition_column, treatment, control)
+    if isinstance(min_observed_per_group, bool) or int(min_observed_per_group) < 1:
+        raise ValueError(
+            f"min_observed_per_group must be >= 1; got {min_observed_per_group!r}. With 0 a "
+            "feature that was never observed would be called present in both groups."
+        )
 
     X = _get_layer(adata, layer=layer)
     obs_col = adata.obs[condition_column].astype(str).to_numpy()
@@ -112,7 +152,13 @@ def on_off_detection(
             f"n_control={int(ctrl_mask.sum())}."
         )
 
-    not_nan = ~np.isnan(X)
+    not_nan, n_imputed = _measured(adata, X)
+    if n_imputed:
+        logger.info(
+            "on_off_detection: %d values of the matrix were imputed; they are not counted as "
+            "detected.",
+            n_imputed,
+        )
     n_treat = not_nan[treat_mask].sum(axis=0).astype(int)
     n_ctrl = not_nan[ctrl_mask].sum(axis=0).astype(int)
 
@@ -123,11 +169,22 @@ def on_off_detection(
     call[ok_treat & ~ok_ctrl] = "on_in_treatment"
     call[~ok_treat & ok_ctrl] = "on_in_control"
 
+    n_treat_total, n_ctrl_total = int(treat_mask.sum()), int(ctrl_mask.sum())
+    detection_p = _fisher_detection_p(n_treat, n_ctrl, n_treat_total, n_ctrl_total)
+    n_detected = n_treat + n_ctrl
+    informative = (n_detected > 0) & (n_detected < n_treat_total + n_ctrl_total)
+    detection_fdr = np.ones_like(detection_p)
+    if informative.any():
+        detection_fdr[informative] = stats.false_discovery_control(
+            detection_p[informative], method="bh"
+        )
     df = pd.DataFrame(
         {
             "n_observed_treatment": n_treat,
             "n_observed_control": n_ctrl,
             "call": call,
+            "detection_p_value": detection_p,
+            "detection_fdr": detection_fdr,
         },
         index=adata.var_names.copy(),
     )
@@ -139,10 +196,17 @@ def on_off_detection(
         "n_samples_treatment": int(treat_mask.sum()),
         "n_samples_control": int(ctrl_mask.sum()),
         "layer": layer,
+        "n_imputed_values_not_counted": n_imputed,
         "n_both": int((call == "both").sum()),
         "n_on_in_treatment": int((call == "on_in_treatment").sum()),
         "n_on_in_control": int((call == "on_in_control").sum()),
         "n_absent": int((call == "absent").sum()),
+        "n_detection_tests": int(informative.sum()),
+        "min_attainable_detection_p": float(
+            _fisher_detection_p(
+                np.array([n_treat_total]), np.array([0]), n_treat_total, n_ctrl_total
+            )[0]
+        ),
     }
     logger.info(
         "on_off_detection: %s vs %s (min_obs=%d) -> both=%d, on_treatment=%d, "
@@ -193,7 +257,9 @@ def annotate_imputed_provenance(
     adata_pre_imputation
         The AnnData used to fit limma **before** imputation replaced any
         NaN values.  Missingness in ``layer`` (default
-        ``"intensity_log2"``) drives the counts.
+        ``"intensity_log2"``) drives the counts.  An object that an
+        alphaPhos imputer filled in place also works: the cells it marked
+        in ``layers["is_imputed"]`` count as missing.
     condition_column, comparison, min_observed_per_group, layer
         Same semantics as :func:`on_off_detection`.
     """
@@ -218,7 +284,7 @@ def annotate_imputed_provenance(
     n_treat_samples = int(treat_mask.sum())
     n_ctrl_samples = int(ctrl_mask.sum())
 
-    not_nan = ~np.isnan(X[:, var_index])
+    not_nan = _measured(adata_pre_imputation, X)[0][:, var_index]
     n_treat_obs = not_nan[treat_mask].sum(axis=0).astype(int)
     n_ctrl_obs = not_nan[ctrl_mask].sum(axis=0).astype(int)
     n_treat_missing = n_treat_samples - n_treat_obs
@@ -260,7 +326,7 @@ def diff_exp_limma_observed_only(
     min_observed_per_group: int = 3,
     covariates: list[str] | None = None,
     layer: str | None = LAYER_INTENSITY_LOG2,
-    imputer: str | None = "hybrid",
+    imputer: str | None = None,
     imputer_kwargs: dict | None = None,
     limma_advanced: dict | None = None,
 ) -> tuple[pd.DataFrame, pd.DataFrame]:
@@ -277,12 +343,12 @@ def diff_exp_limma_observed_only(
        ``min_observed_per_group`` observed values.  Features present in
        only one group are moved to the on/off table, NOT tested by
        limma.
-    3. Imputing the filtered subset with hybrid imputation (which now
-       only fills sparse cells within an otherwise-observed group; a
-       whole group cannot be imputed because the filter removed those
-       features).
-    4. Running :func:`diff_exp_limma` on the strict-filtered, imputed
-       matrix.
+    3. By default (``imputer=None``) nothing is imputed: the sites are
+       tested on their observed values.  ``imputer="hybrid"`` or
+       ``"knn"`` fills the sparse cells within an otherwise-observed group
+       first (a whole group cannot be imputed because the filter removed
+       those features); ``"hybrid"`` was the default up to 0.25.0.
+    4. Running :func:`diff_exp_limma` on the strict-filtered matrix.
     5. Annotating each result row with observation counts and an
        ``imputed_driven`` flag (kept for transparency; should always be
        False by construction after the strict filter, but exposed for
@@ -305,11 +371,15 @@ def diff_exp_limma_observed_only(
     layer
         The log2 layer to test.  Default ``"intensity_log2"``.
     imputer
-        Which imputer to run on the filtered subset.  ``"hybrid"``
-        (default) calls :func:`alphaphos.impute_hybrid`.  ``None`` skips
-        imputation -- users who prefer a truly imputation-free run
-        should pass ``None`` and expect ``diff_exp_limma`` to still
-        error on any residual NaN (rare on strict-filtered data).
+        ``None`` (default since 0.25.1) skips imputation: the sites are
+        tested on their observed values (``diff_exp_limma(missing="observed")``),
+        each with its own residual df, so no invented value enters the test.
+        ``"hybrid"`` calls :func:`alphaphos.impute_hybrid` on the filtered
+        subset first (the default up to 0.25.0; pass it to reproduce earlier
+        analyses); ``"knn"`` the site-based KNN.  In simulation imputing
+        first cost 14-34 % of the true findings, and with a detection limit
+        that differs between the groups it produced false positives
+        (``docs/modules/stats/index.md``).
     imputer_kwargs
         Passed through to the imputer.
     limma_advanced
@@ -370,6 +440,9 @@ def diff_exp_limma_observed_only(
         covariates=covariates,
         layer=layer,
         advanced=limma_advanced,
+        # Only reached with NaN when imputer is None; the filter above already
+        # guarantees this many observations per group.
+        min_obs_per_group=max(1, int(min_observed_per_group)),
     )
     result = annotate_imputed_provenance(
         result,
@@ -385,6 +458,25 @@ def diff_exp_limma_observed_only(
 # ---------------------------------------------------------------------------
 # helpers
 # ---------------------------------------------------------------------------
+
+
+def _fisher_detection_p(
+    n_treat: np.ndarray, n_ctrl: np.ndarray, n_treat_total: int, n_ctrl_total: int
+) -> np.ndarray:
+    """Two-sided Fisher exact p-value of every (observed in treatment, observed in control)."""
+    pairs = np.stack([n_treat, n_ctrl], axis=1)
+    unique, inverse = np.unique(pairs, axis=0, return_inverse=True)
+    p_unique = np.array(
+        [
+            stats.fisher_exact(
+                [[int(a), n_treat_total - int(a)], [int(c), n_ctrl_total - int(c)]],
+                alternative="two-sided",
+            )[1]
+            for a, c in unique
+        ],
+        dtype=np.float64,
+    )
+    return p_unique[np.ravel(inverse)]
 
 
 def _validate_contrast(
@@ -406,6 +498,19 @@ def _validate_contrast(
         )
 
 
+def _measured(adata: ad.AnnData, X: np.ndarray) -> tuple[np.ndarray, int]:
+    """Cells of ``X`` that hold a measurement, and how many imputed cells were set aside.
+
+    A cell is measured when it is not ``NaN`` and no imputer marked it in
+    ``layers["is_imputed"]``.
+    """
+    measured = ~np.isnan(X)
+    if LAYER_IS_IMPUTED not in adata.layers:
+        return measured, 0
+    imputed = np.asarray(adata.layers[LAYER_IS_IMPUTED], dtype=bool) & measured
+    return measured & ~imputed, int(imputed.sum())
+
+
 def _get_layer(adata: ad.AnnData, *, layer: str | None) -> np.ndarray:
     if layer is None:
         X = adata.X
@@ -415,4 +520,6 @@ def _get_layer(adata: ad.AnnData, *, layer: str | None) -> np.ndarray:
                 f"layer={layer!r} not in adata.layers. Available: {list(adata.layers.keys())}"
             )
         X = adata.layers[layer]
-    return np.asarray(X, dtype=float)
+    from alphaphos.stats._observed import as_intensity_matrix
+
+    return as_intensity_matrix(X, where=f"layer={layer!r}" if layer else "adata.X")

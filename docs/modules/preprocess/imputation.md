@@ -18,6 +18,40 @@ adata2 = ap.impute_hybrid(adata, copy=True)   # explicit fresh copy
 Both operate on `layers["intensity_log2"]` by default and require that the target
 layer has no all-NaN sites (run [`filter_by_completeness`](filter.md) first).
 
+## What imputation leaves behind
+
+Imputation overwrites the matrix: afterwards a filled-in number looks like a measurement.
+Every alphaPhos imputer (these two and `impute_pimms`) therefore records what it did:
+
+- `adata.layers["is_imputed"]` -- `True` where a missing value was replaced. Cells filled by
+  an earlier call stay marked.
+- `adata.uns["alphaphos"]["imputation"]` -- the methods used (`"methods"`), the parameters
+  of each, the slot that was written, and the number and share of imputed values.
+
+```python
+ap.impute_hybrid(adata)
+adata.layers["is_imputed"].mean()                 # share of the matrix that is imputed
+adata.uns["alphaphos"]["imputation"]["methods"]   # ['hybrid']
+```
+
+What reads the record:
+
+- [`ap.diff_exp_limma`](../stats/index.md) and its siblings test an imputed matrix as they
+  are asked to, and say so: the result carries `attrs["imputation"]` (methods, number and
+  share of imputed values among the tested samples) and
+  [`ap.stats.methods_text`](../stats/index.md#methods-paragraph) writes it into the methods
+  paragraph. A layer kept from before the imputation is recognised as measured.
+- [`ap.on_off_detection`](../stats/index.md#onoff-detection) counts measured values only, so
+  its table is the same before and after an in-place imputation.
+
+Since 0.25.1 the differential tests work on the measured values directly, so **imputation is
+not needed for testing** -- keep it for what needs a complete matrix (PCA, clustering,
+heat maps). If you impute for those, impute a copy (`copy=True`) or keep the measured layer
+(`adata.layers["measured"] = adata.layers["intensity_log2"].copy()`) and test that.
+
+Write your own imputer? Call `alphaphos.preprocess.impute.record_imputation(adata,
+filled=mask, method="my_method", layer=..., parameters={...})` so the tests can see it.
+
 ## Scientific basis
 
 DIA phosphosite missingness is a mixture of two mechanisms:

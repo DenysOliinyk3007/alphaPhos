@@ -101,9 +101,11 @@ def pathway_enrichment(
         Reactome + MSigDB Hallmark for the chosen organism.  See
         https://maayanlab.cloud/Enrichr/#libraries for the full list.
     background
-        - ``"phosphoproteome"`` (default) -- use every gene symbol in
-          ``diff_exp_result.index`` (every tested site).  This is the
-          right choice when no proteome data is available.
+        - ``"phosphoproteome"`` (default) -- use the gene symbols of every
+          **tested** site of ``diff_exp_result`` (rows with a finite
+          ``fdr_col``).  Rows the differential test could not test are not
+          part of the universe: they could never have been hits.  This is
+          the right choice when no proteome data is available.
         - A ``list[str]`` or ``pd.DataFrame`` -- caller-supplied gene
           symbols.  Pass proteome-identified genes here when available;
           this is the rigorous choice.
@@ -149,6 +151,15 @@ def pathway_enrichment(
     background mode does not return an ``Overlap`` column, so both are
     derived here.
 
+    Notes
+    -----
+    **Data leave the machine.**  The test is computed by the Enrichr web
+    service (through ``gseapy``): the foreground gene symbols and the
+    background gene symbols are uploaded to ``maayanlab.cloud``.  No
+    intensities, sample names or site positions are sent, but a gene list
+    of an unpublished experiment is.  For an analysis that stays local, use
+    :func:`alphaphos.enrichment.ora` with gene sets on disk.
+
     Sorted by ``fdr`` ascending within each ``direction`` + ``library``.
     ``.attrs["provenance"]`` records libraries, background_type,
     n_background_genes, thresholds, gseapy version, and n_foreground per
@@ -187,9 +198,22 @@ def pathway_enrichment(
 
     key_to_gene = gene_map(diff_exp_result, keys, gene_column=gene_column)
 
+    # Only tested sites belong to the universe: a row without an FDR could
+    # never have been a hit, so counting its gene as "not a hit" would
+    # inflate every enrichment.
+    tested = ~pd.isna(fdrs)
+    n_untested = int((~tested).sum())
+    if n_untested:
+        logger.info(
+            "pathway_enrichment: %d of %d rows were not tested (no %s) and are left out of "
+            "the phosphoproteome background.",
+            n_untested,
+            len(keys),
+            fdr_col,
+        )
     bg_genes, background_type = _resolve_background(
         background,
-        diff_exp_keys=keys,
+        diff_exp_keys=[k for k, ok in zip(keys, tested, strict=True) if ok],
         key_to_gene=key_to_gene,
     )
 
@@ -289,6 +313,7 @@ def pathway_enrichment(
         "libraries": libraries,
         "background_type": background_type,
         "n_background_genes": len(bg_genes) if bg_genes is not None else None,
+        "n_rows_not_tested": n_untested,
         "fdr_threshold": fdr_threshold,
         "log2fc_threshold": log2fc_threshold,
         "direction": direction,

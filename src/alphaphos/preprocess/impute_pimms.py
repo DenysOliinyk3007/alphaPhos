@@ -222,7 +222,17 @@ def impute_pimms(
     X_imputed_df = X_imputed_df.reindex(columns=X_wide.columns, index=X_wide.index)
 
     _wide_to_adata(adata, X_imputed_df.to_numpy(dtype=np.float32), layer=layer)
-    adata.layers["is_imputed"] = was_nan.astype(bool)
+    from alphaphos.preprocess.impute import record_imputation
+
+    # The mask and the record shared by all imputers; the differential tests
+    # read them.  (The PIMMS-specific record below stays where it was.)
+    record_imputation(
+        adata,
+        filled=was_nan.astype(bool),
+        method="pimms",
+        layer=layer,
+        parameters={"model": model, "seed": int(seed), "epochs_max": int(epochs_max)},
+    )
 
     try:
         import pimmslearn as _pl

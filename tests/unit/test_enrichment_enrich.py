@@ -193,10 +193,26 @@ class TestGSEA:
         r2 = gsea(ranked, library, min_set_size=5, n_permutations=500, seed=42)
         pd.testing.assert_frame_equal(r1, r2)
 
-    def test_nan_ranks_rejected(self):
-        ranked = pd.Series([1.0, float("nan"), 2.0], index=["A", "B", "C"])
-        with pytest.raises(ValueError, match="NaN"):
-            gsea(ranked, {"lib": {"set": ["A", "C"]}}, min_set_size=1, n_permutations=100)
+    def test_untested_sites_are_left_out_of_the_universe(self):
+        rng = np.random.default_rng(3)
+        n = 120
+        ranked = pd.Series(rng.normal(0, 1, n), index=[f"S{i}" for i in range(n)])
+        library = {"lib": {"set": [f"S{i}" for i in range(15)]}}
+        with_untested = ranked.copy()
+        with_untested.iloc[20::5] = float("nan")
+        result = gsea(with_untested, library, min_set_size=5, n_permutations=300, seed=1)
+        reference = gsea(
+            with_untested.dropna(), library, min_set_size=5, n_permutations=300, seed=1
+        )
+        pd.testing.assert_frame_equal(result, reference)
+        assert result.attrs["n_dropped_nan"] == int(with_untested.isna().sum())
+        assert result.attrs["n_universe"] == int(with_untested.notna().sum())
+        assert reference.attrs["n_dropped_nan"] == 0
+
+    def test_only_untested_sites_is_an_error(self):
+        ranked = pd.Series([float("nan"), float("nan")], index=["A", "B"])
+        with pytest.raises(ValueError, match="no site was tested"):
+            gsea(ranked, {"lib": {"set": ["A", "B"]}}, min_set_size=1, n_permutations=100)
 
     def test_leading_edge_reported(self):
         rng = np.random.default_rng(0)

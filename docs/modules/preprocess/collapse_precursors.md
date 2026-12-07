@@ -95,7 +95,8 @@ ap.collapse_precursors(
 | `annotate_localization` | `True` | Parse `EG.PTMLocalizationProbabilities` and store best-position + best-probability in `.var`. Required when `classI_cutoff` is set. | `False` to skip parsing (loc columns present but NaN). |
 | `classI_cutoff` | `0.75` | Drop phospho precursors whose PEAK localization probability across all runs is below this threshold. Natural analog of site-level `localization_strategy="global_max"` -- a precursor confidently localized in ANY run passes; one that was never confident anywhere is dropped. Non-phospho precursors (when `phospho_only=False`) bypass the gate. | Any float in [0, 1]; `None` disables the gate entirely (rationale-doc fallback for datasets where the loc metric is known unreliable). |
 
-Use `ap.resolve_precursor_settings(advanced)` to preview the fully-resolved
+Use `alphaphos.preprocess.collapse_precursors.resolve_precursor_settings(advanced)` to
+preview the fully-resolved
 settings dict.
 
 ## Output

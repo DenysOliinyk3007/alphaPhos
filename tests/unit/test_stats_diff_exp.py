@@ -202,14 +202,23 @@ class TestValidation:
                 comparison=("trt", "trt"),
             )
 
-    def test_nan_rejected(self, two_group_adata):
+    def test_nan_rejected_on_request(self, two_group_adata):
+        # Since 0.25.1 a matrix with NaN is tested on its observed values by
+        # default (tests/unit/test_stats_observed.py); missing="raise" keeps
+        # the old refusal.
         two_group_adata.layers[LAYER_INTENSITY_LOG2][0, 0] = np.nan
         with pytest.raises(ValueError, match="NaN"):
             diff_exp_limma(
                 two_group_adata,
                 condition_column="condition",
                 comparison=("trt", "ctrl"),
+                missing="raise",
             )
+        result = diff_exp_limma(
+            two_group_adata, condition_column="condition", comparison=("trt", "ctrl")
+        )
+        assert result["p_value"].notna().all()
+        assert "df_residual" in result.columns
 
     def test_linear_scale_rejected(self, two_group_adata):
         # 2**20 ~ 1e6 -- linear-scale MS intensity range

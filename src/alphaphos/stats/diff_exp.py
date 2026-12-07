@@ -14,6 +14,29 @@ The clean-room stack reproduces inmoose's moderated t, prior and F to ~1e-13
 (``pf(F, rank, df_prior + df_residual)``) where inmoose 0.9.1 reports the
 chi-square limit (``df2 = inf``), which is anti-conservative.
 
+Missing values
+--------------
+A matrix with ``NaN`` is tested as it is (``missing="observed"``, the
+default): every feature is fitted on the samples in which it was observed,
+with its own residual df, and a contrast the observed samples cannot identify
+comes back as ``NaN`` -- nothing is imputed
+(:mod:`alphaphos.stats.linear_model_observed`, validated against R limma).
+Values of a condition level in which a feature was seen fewer than
+``min_obs_per_group`` times are set aside.  Such tables carry
+``df_residual``, ``n_observed_treatment`` and ``n_observed_control`` and no
+``B``.  ``missing="raise"`` restores the old refusal.  Complete matrices take
+the same code path as before and give the same numbers.
+
+Repeated measures
+-----------------
+``block_column`` with ``block_model="random"`` treats the block (patient,
+donor, animal) as a random effect: the within-block correlation is estimated
+across features (limma's ``duplicateCorrelation``) and enters the fit.  This
+is the only valid model when the condition varies BETWEEN blocks -- e.g.
+diseased vs healthy donors with several samples per donor; ``"fixed"`` is not
+estimable there, and leaving the block out counts the samples of one donor as
+independent replicates.
+
 Result columns (two-group / per-contrast tables):
 
 * ``log2fc``   -- ``mean(treatment) - mean(control)`` on the input layer's scale.
@@ -21,8 +44,9 @@ Result columns (two-group / per-contrast tables):
 * ``t_stat``   -- moderated t-statistic.
 * ``p_value``  -- p-value from the moderated t-test.
 * ``fdr``      -- Benjamini-Hochberg adjusted p-value across all sites.
-* ``B``        -- log-odds of differential expression (limma's ``B``).
-* ``ave_expr`` -- mean across all samples of the input layer.
+* ``B``        -- log-odds of differential expression (limma's ``B``;
+  complete matrices on the inmoose backend only).
+* ``ave_expr`` -- mean of the observed values across all samples used.
 
 The returned DataFrame is indexed by ``adata.var_names`` (input order
 preserved).  ``.attrs`` carries a ``contrast_direction`` note stating
@@ -42,10 +66,12 @@ import pandas as pd
 from alphaphos.constants import (
     LAYER_INTENSITY_LOG2,
     LAYER_INTENSITY_LOG2_PRECOMBAT,
+    LAYER_IS_IMPUTED,
     LOG_SCALE_MEDIAN_CEILING,
     MIN_REPLICATES_WARNING,
     UNS_ALPHAPHOS,
     UNS_BATCH_CORRECTION,
+    UNS_IMPUTATION,
 )
 from alphaphos.stats.design import covariate_is_continuous, sanitize_and_map_levels
 
@@ -110,14 +136,16 @@ def diff_exp_limma(
     covariates: list[str] | None = None,
     layer: str | None = LAYER_INTENSITY_LOG2,
     advanced: dict | None = None,
+    missing: str = "observed",
+    min_obs_per_group: int = 2,
 ) -> pd.DataFrame:
     """Run a two-group moderated t-test on ``adata``.
 
     Parameters
     ----------
     adata : AnnData
-        Shape ``(n_samples, n_sites)``. Values must be log-scale and free
-        of NaN in the samples used for the comparison.
+        Shape ``(n_samples, n_sites)``. Values must be log-scale; ``NaN``
+        marks a missing value (see ``missing``).
     condition_column : str
         Column in ``adata.obs`` that holds the group label.
     comparison : (treatment, control)
@@ -142,27 +170,43 @@ def diff_exp_limma(
           ``NotImplementedError``.
         - ``winsor_tail_p`` ((float, float)): passed to ``eBayes``; only
           meaningful with ``robust``.
+    missing : {"observed", "raise"}
+        What to do when the tested matrix has ``NaN``.  ``"observed"``
+        (default) fits every site on the samples in which it was observed --
+        no imputation; a site whose compared groups are not both observed
+        often enough gets ``NaN`` statistics (see
+        :func:`alphaphos.on_off_detection` for those).  ``"raise"`` refuses
+        the matrix, as before 0.25.1.  A complete matrix is unaffected.
+    min_obs_per_group : int
+        Only with missing values: a site is tested when it was observed at
+        least this many times in BOTH groups.  Default 2 (each group
+        contributes to the variance); 1 is limma's behaviour.
 
     Returns
     -------
     pandas.DataFrame
         One row per site, indexed by ``adata.var_names`` (input order
         preserved). See module docstring for column semantics.
-        ``result.attrs["contrast_direction"]`` names the convention.
+        ``result.attrs["contrast_direction"]`` names the convention.  With
+        missing values the table has ``log2fc, se, t_stat, p_value, fdr,
+        df_moderated, prior_variance, ave_expr, df_residual,
+        n_observed_treatment, n_observed_control`` (no ``B``), and ``fdr`` is
+        Benjamini-Hochberg over the tested sites.
 
     Raises
     ------
     ImportError
-        If ``inmoose`` is not installed. Install with
-        ``pip install alphaPhos[stats]``.
+        If the matrix is complete and ``inmoose`` is not installed. Install
+        with ``pip install alphaPhos[stats]``.
     ValueError
-        If input validation fails (bad levels, NaN in the tested layer,
-        duplicate var names, non-log data, unknown ``advanced`` keys).
+        If input validation fails (bad levels, duplicate var names, non-log
+        data, unknown ``advanced`` keys, NaN with ``missing="raise"``).
     KeyError
         If ``condition_column`` / ``covariates`` / ``layer`` are absent.
     """
-    _require_stats_deps("diff_exp_limma")
+    from alphaphos.stats._observed import check_missing_args
 
+    check_missing_args(missing, min_obs_per_group)
     settings = _resolve_stats_settings(advanced)
 
     # Levels are compared as strings throughout (obs columns are often
@@ -185,9 +229,40 @@ def diff_exp_limma(
     _warn_on_small_groups(sub, condition_column, [treatment, control])
 
     X = _get_matrix(sub, layer=layer)
-    _validate_no_nan(X, layer=layer)
+    has_missing = _has_missing(X, layer=layer, missing=missing)
     _validate_log_scale(X, layer=layer)
+    contrast_string_display = f"{condition_column}[{treatment}]-{condition_column}[{control}]"
+    stamp = {
+        "analysis": "moderated_t",
+        "adata": sub,
+        "condition_column": condition_column,
+        "levels": [treatment, control],
+        "covariates": covariates,
+        "block_column": None,
+        "block_model": None,
+        "layer": layer,
+        "trend": settings["trend"],
+        "imputation": _imputed_input(sub, layer, caller="diff_exp_limma"),
+    }
+    # A single feature leaves nothing to estimate a variance prior from; the
+    # observed-value path handles that case (no moderation), inmoose does not.
+    if has_missing or sub.n_vars < 2:
+        return _stamp(
+            _two_group_observed(
+                sub,
+                X,
+                condition_column=condition_column,
+                treatment=treatment,
+                control=control,
+                covariates=covariates,
+                trend=settings["trend"],
+                min_obs_per_group=min_obs_per_group,
+            ),
+            engine="observed",
+            **stamp,
+        )
 
+    _require_stats_deps("diff_exp_limma")
     design, level_names = _build_design(
         sub,
         condition_column=condition_column,
@@ -199,9 +274,8 @@ def diff_exp_limma(
     # Internal contrast string uses the sanitized levels (they must be valid
     # Python identifiers because inmoose.makeContrasts evals the string).
     contrast_string_internal = f"{level_names['treatment']}-{level_names['control']}"
-    # User-facing contrast string preserves the original labels for display /
-    # provenance in result.attrs.
-    contrast_string_display = f"{condition_column}[{treatment}]-{condition_column}[{control}]"
+    # contrast_string_display (above) preserves the original labels for
+    # display / provenance in result.attrs.
     logger.info(
         "diff_exp_limma: contrast=%s | n_sites=%d | design=%s",
         contrast_string_display,
@@ -222,12 +296,102 @@ def diff_exp_limma(
     tt = pd.DataFrame(limma.topTable(fit2, coef=contrast_name, number=np.inf)).sort_index()
     tt.index = sub.var_names
 
-    return _finalize_result(
-        tt,
-        treatment=treatment,
-        control=control,
-        contrast_string=contrast_string_display,
+    return _stamp(
+        _finalize_result(
+            tt,
+            treatment=treatment,
+            control=control,
+            contrast_string=contrast_string_display,
+        ),
+        engine="inmoose",
+        **stamp,
     )
+
+
+def _stamp(
+    result: pd.DataFrame,
+    *,
+    analysis: str,
+    engine: str,
+    adata: ad.AnnData,
+    condition_column: str,
+    levels: list[str],
+    covariates: list[str] | None,
+    block_column: str | None,
+    block_model: str | None,
+    layer: str | None,
+    trend: bool,
+    imputation: dict | None = None,
+) -> pd.DataFrame:
+    """Record what was run in ``result.attrs``, the same keys on every path.
+
+    :func:`alphaphos.stats.methods_text` writes its paragraph from these.
+    ``engine`` is ``"observed"`` (per-feature fit on measured values),
+    ``"complete"`` (alphaPhos linear model on a complete matrix) or
+    ``"inmoose"`` (two-group test through inmoose's limma port).
+    ``imputation`` is what :func:`_imputed_input` found in the tested matrix.
+    """
+    from alphaphos._version import __version__
+
+    labels = adata.obs[condition_column].astype(str)
+    result.attrs.update(
+        {
+            "analysis": analysis,
+            "engine": engine,
+            "condition_column": condition_column,
+            "covariates": tuple(covariates or ()),
+            "block_column": block_column,
+            "block_model": block_model if block_column is not None else None,
+            "layer": layer,
+            "group_sizes": {str(lv): int((labels == str(lv)).sum()) for lv in levels},
+            "n_features": len(result),
+            "imputation": imputation,
+            "alphaphos_version": __version__,
+        }
+    )
+    result.attrs.setdefault("trend", bool(trend))
+    return result
+
+
+def _imputed_input(adata: ad.AnnData, layer: str | None, *, caller: str) -> dict | None:
+    """What an alphaPhos imputer put into the tested matrix, or ``None``.
+
+    The imputers mark the cells they fill in ``layers["is_imputed"]``.  A
+    cell counts here when it is marked **and** the tested matrix holds a
+    value there, so a layer kept from before the imputation is reported as
+    measured, and a layer derived from the imputed one as imputed.  The
+    test itself is not changed: imputed values enter it like measurements,
+    which is why the result has to say so.
+    """
+    if LAYER_IS_IMPUTED not in adata.layers:
+        return None
+    X = adata.X if layer is None else adata.layers[layer]
+    if not isinstance(X, np.ndarray):
+        return None  # sparse and other containers are refused later, with a message
+    with np.errstate(invalid="ignore"):
+        imputed = np.asarray(adata.layers[LAYER_IS_IMPUTED], dtype=bool) & np.isfinite(
+            X.astype(float, copy=False)
+        )
+    n_imputed = int(imputed.sum())
+    if n_imputed == 0:
+        return None
+    record = adata.uns.get(UNS_ALPHAPHOS, {}).get(UNS_IMPUTATION) or {}
+    methods = tuple(str(m) for m in record.get("methods", ())) or ("unknown",)
+    found = {
+        "methods": methods,
+        "n_imputed_values": n_imputed,
+        "fraction_imputed": n_imputed / imputed.size,
+    }
+    logger.info(
+        "%s: %d of the %d tested values (%.1f %%) were imputed (%s). They enter the test like "
+        "measurements; the result records this in attrs['imputation'].",
+        caller,
+        n_imputed,
+        imputed.size,
+        100.0 * found["fraction_imputed"],
+        ", ".join(methods),
+    )
+    return found
 
 
 def _refuse_double_batch_correction(
@@ -369,8 +533,10 @@ def _validate_inputs(
 
 
 def _get_matrix(adata: ad.AnnData, *, layer: str | None) -> np.ndarray:
+    from alphaphos.stats._observed import as_intensity_matrix
+
     X = adata.X if layer is None else adata.layers[layer]
-    return np.asarray(X, dtype=float)
+    return as_intensity_matrix(X, where=f"layer={layer!r}" if layer else "adata.X")
 
 
 def _validate_no_nan(X: np.ndarray, *, layer: str | None) -> None:
@@ -378,9 +544,67 @@ def _validate_no_nan(X: np.ndarray, *, layer: str | None) -> None:
         n_nan = int(np.isnan(X).sum())
         where = f"layer={layer!r}" if layer else "adata.X"
         raise ValueError(
-            f"{n_nan} NaN values in {where}. limma cannot fit rows with missing values; "
-            "run alphaphos.filter_by_completeness and alphaphos.impute_hybrid first."
+            f"{n_nan} NaN values in {where} and missing='raise'. Pass missing='observed' "
+            "to test every feature on its observed values, or run "
+            "alphaphos.filter_by_completeness and alphaphos.impute_hybrid first."
         )
+
+
+def _has_missing(X: np.ndarray, *, layer: str | None, missing: str) -> bool:
+    """Whether ``X`` has missing values; raises for them when ``missing="raise"``."""
+    if not np.isnan(X).any():
+        return False
+    if missing == "raise":
+        _validate_no_nan(X, layer=layer)
+    return True
+
+
+def _two_group_observed(
+    sub: ad.AnnData,
+    X: np.ndarray,
+    *,
+    condition_column: str,
+    treatment: str,
+    control: str,
+    covariates: list[str] | None,
+    trend: bool,
+    min_obs_per_group: int,
+) -> pd.DataFrame:
+    """Two-group moderated t-test on observed values (no imputation, no inmoose)."""
+    from alphaphos.stats._observed import check_group_sizes, contrast_tables, run_observed
+    from alphaphos.stats.design import design_matrix
+
+    labels = sub.obs[condition_column].astype(str).to_numpy()
+    check_group_sizes(labels, [treatment, control], min_obs_per_group)
+    dm = design_matrix(
+        sub, condition_column=condition_column, reference_level=control, covariates=covariates
+    )
+    C = _pairwise_contrast_matrix(dm, condition_column, {"contrast": (treatment, control)})
+    run = run_observed(
+        X, dm, labels, C, ["contrast"], trend=trend, min_obs_per_group=min_obs_per_group
+    )
+    tables = contrast_tables(
+        run, sub.var_names, {"contrast": (treatment, control)}, condition_column=condition_column
+    )
+    return tables["contrast"]
+
+
+def _pairwise_contrast_matrix(
+    dm, condition_column: str, pairs: dict[str, tuple[str, str]]
+) -> np.ndarray:
+    """One column per ``(treatment, control)`` pair: +1 / -1 on the two level coefficients."""
+    coef_index = {label: i for i, label in enumerate(dm.coefficient_labels)}
+    C = np.zeros((len(dm.coefficient_labels), len(pairs)), dtype=np.float64)
+    for j, (name, (trt, ctrl)) in enumerate(pairs.items()):
+        if str(trt) == str(ctrl):
+            # +1 and -1 would land on one coefficient and leave "-mean(level)".
+            raise ValueError(
+                f"contrasts[{name!r}] compares level {str(trt)!r} with itself; treatment and "
+                "control must be different levels."
+            )
+        C[coef_index[f"{condition_column}[{dm.level_sanitization[str(trt)]}]"], j] = 1.0
+        C[coef_index[f"{condition_column}[{dm.level_sanitization[str(ctrl)]}]"], j] = -1.0
+    return C
 
 
 def _validate_log_scale(X: np.ndarray, *, layer: str | None) -> None:
@@ -543,6 +767,10 @@ def diff_exp_limma_contrasts(
     layer: str | None = LAYER_INTENSITY_LOG2,
     joint: bool = True,
     advanced: dict | None = None,
+    block_model: str = "fixed",
+    missing: str = "observed",
+    min_obs_per_group: int = 2,
+    block_correlation: float | None = None,
 ) -> dict[str, pd.DataFrame]:
     """Multi-contrast moderated t-tests on one ``AnnData``.
 
@@ -559,8 +787,31 @@ def diff_exp_limma_contrasts(
         generated as ``f"{treatment}_vs_{control}"``) or a dict
         ``{name: (treatment, control)}``.
     block_column
-        Optional paired-block factor (e.g. ``"patient"``) added to the
-        design as fixed effects.  Only used when ``joint=True``.
+        Optional block factor (e.g. ``"patient"``).  Only used when
+        ``joint=True``; see ``block_model`` for how it enters.
+    block_model : {"fixed", "random"}
+        - ``"fixed"`` (default): one coefficient per block level.  Right for
+          paired designs, where every block holds all compared conditions
+          (before/after in the same patient).  A contrast between conditions
+          that never share a block is not estimable; the design is then
+          rank-deficient and raises.
+        - ``"random"``: the block is a random effect.  The within-block
+          correlation is estimated across features by REML (limma's
+          ``duplicateCorrelation``) and the fit is generalised least squares
+          at that correlation.  Required when the condition varies between
+          blocks (diseased vs healthy donors, several samples per donor), and
+          it also recovers between-block information in unbalanced paired
+          designs.  ``.attrs["block_correlation"]`` records the estimate.
+    block_correlation : float, optional
+        Use this within-block correlation instead of estimating it (as the
+        ``correlation`` argument of limma's ``lmFit``).  For
+        ``block_model="random"`` only -- to analyse a subset of samples with
+        the correlation of the whole experiment, or to see how much a result
+        depends on it.
+    missing, min_obs_per_group
+        As in :func:`diff_exp_limma`.  With ``joint=True`` a contrast needs
+        ``min_obs_per_group`` observations in each of its two levels; the
+        variance is pooled over all levels in which the feature passes.
     joint
         - ``True`` (default): fit **one** linear model across all samples
           with all condition levels + covariates + block, then test each
@@ -584,8 +835,15 @@ def diff_exp_limma_contrasts(
         columns (the joint EB prior, per feature under limma-trend);
         ``.attrs["prior_df"]`` / ``["trend"]`` record the rest of the prior.  ``joint=False``
         results match :func:`diff_exp_limma`'s columns exactly (log2fc,
-        se, t_stat, p_value, fdr, B, ave_expr).
+        se, t_stat, p_value, fdr, B, ave_expr).  With missing values or
+        ``block_model="random"`` the tables also carry ``df_residual``,
+        ``n_observed_treatment`` and ``n_observed_control``, and untestable
+        features are ``NaN``.
     """
+    from alphaphos.stats._observed import check_block_args, check_missing_args
+
+    check_missing_args(missing, min_obs_per_group)
+    check_block_args(block_column, block_model, block_correlation)
     if isinstance(contrasts, list):
         contrasts = {f"{t}_vs_{c}": (t, c) for t, c in contrasts}
     if not contrasts:
@@ -612,6 +870,8 @@ def diff_exp_limma_contrasts(
                 covariates=covariates,
                 layer=layer,
                 advanced=advanced,
+                missing=missing,
+                min_obs_per_group=min_obs_per_group,
             )
         return results
 
@@ -647,30 +907,60 @@ def diff_exp_limma_contrasts(
     )
 
     X = _get_matrix(adata, layer=layer)
-    _validate_no_nan(X, layer=layer)
+    has_missing = _has_missing(X, layer=layer, missing=missing)
     _validate_log_scale(X, layer=layer)
 
+    random_block = block_column is not None and block_model == "random"
     dm = design_matrix(
         adata,
         condition_column=condition_column,
         covariates=covariates,
-        block_column=block_column,
+        block_column=None if random_block else block_column,
     )
+    # One column per contrast.  Condition-column encoding is
+    # ``condition[<sanitized_level>]`` -- map raw level -> sanitized.
+    C = _pairwise_contrast_matrix(dm, condition_column, contrasts)
+
+    stamp = {
+        "analysis": "moderated_t",
+        "adata": adata,
+        "imputation": _imputed_input(adata, layer, caller="diff_exp_limma_contrasts"),
+        "condition_column": condition_column,
+        "levels": list(dm.condition_levels),
+        "covariates": covariates,
+        "block_column": block_column,
+        "block_model": block_model,
+        "layer": layer,
+        "trend": settings["trend"],
+    }
+    if has_missing or random_block:
+        from alphaphos.stats._observed import check_group_sizes, contrast_tables, run_observed
+
+        labels = adata.obs[condition_column].astype(str).to_numpy()
+        check_group_sizes(
+            labels,
+            sorted({str(lv) for pair in contrasts.values() for lv in pair}),
+            min_obs_per_group,
+        )
+        run = run_observed(
+            X,
+            dm,
+            labels,
+            C,
+            list(contrasts.keys()),
+            trend=settings["trend"],
+            min_obs_per_group=min_obs_per_group,
+            block=_block_labels(adata, block_column) if random_block else None,
+            block_correlation=block_correlation,
+        )
+        tables = contrast_tables(run, adata.var_names, contrasts, condition_column=condition_column)
+        for table in tables.values():
+            _stamp(table, engine="observed", **stamp)
+        return tables
+
     fit = lm_fit(X, dm.frame.to_numpy(), coefficient_labels=dm.coefficient_labels)
     # Fit the EB prior once (constant or intensity trend), reused across all contrasts.
     prior = fit_prior(fit, trend=settings["trend"])
-
-    # Build one column per contrast.  Condition-column encoding is
-    # ``condition[<sanitized_level>]`` -- map raw level -> sanitized.
-    coef_index = {label: i for i, label in enumerate(dm.coefficient_labels)}
-    C = np.zeros((len(dm.coefficient_labels), len(contrasts)), dtype=np.float64)
-    for j, (_name, (trt, ctrl)) in enumerate(contrasts.items()):
-        trt_safe = dm.level_sanitization[str(trt)]
-        ctrl_safe = dm.level_sanitization[str(ctrl)]
-        trt_coef = f"{condition_column}[{trt_safe}]"
-        ctrl_coef = f"{condition_column}[{ctrl_safe}]"
-        C[coef_index[trt_coef], j] = 1.0
-        C[coef_index[ctrl_coef], j] = -1.0
 
     cf = contrasts_fit(fit, C, contrast_labels=list(contrasts.keys()))
     raw_results = moderated_t_test(
@@ -695,8 +985,25 @@ def diff_exp_limma_contrasts(
         r.attrs["control"] = ctrl
         r.attrs["prior_df"] = prior.prior_df
         r.attrs["trend"] = prior.trend
-        finalized[name] = r
+        r.attrs["contrast_name"] = name
+        finalized[name] = _stamp(r, engine="complete", **stamp)
     return finalized
+
+
+def _block_labels(adata: ad.AnnData, block_column: str) -> np.ndarray:
+    """Block label of every sample, for the random-block model."""
+    column = adata.obs[block_column]
+    if column.isna().any():
+        raise ValueError(
+            f"adata.obs[{block_column!r}] contains NaN; the block factor must be complete."
+        )
+    labels = column.astype(str).to_numpy()
+    if len(set(labels)) == len(labels):
+        raise ValueError(
+            f"block_column {block_column!r} has one sample per level, so there is no "
+            "within-block correlation to model; drop block_column."
+        )
+    return labels
 
 
 def _resolve_joint_settings(advanced: dict | None) -> dict:
@@ -719,11 +1026,28 @@ def diff_exp_anova(
     covariates: list[str] | None = None,
     layer: str | None = LAYER_INTENSITY_LOG2,
     advanced: dict | None = None,
+    block_column: str | None = None,
+    block_model: str = "fixed",
+    missing: str = "observed",
+    min_obs_per_group: int = 2,
+    partial: bool = True,
+    block_correlation: float | None = None,
 ) -> pd.DataFrame:
     """Moderated F-test per feature across all condition levels (ANOVA-style).
 
     ``advanced={"trend": bool}`` selects the limma-trend (default) or the
     constant prior; other keys raise (they belong to the inmoose backend).
+
+    ``block_column`` / ``block_model`` add a block factor as in
+    :func:`diff_exp_limma_contrasts` (``"random"`` for repeated measures).
+
+    Missing values (``missing="observed"``, the default) are not imputed: a
+    feature is tested on the condition levels in which it was observed at
+    least ``min_obs_per_group`` times.  With ``partial=True`` (default) that
+    may be a subset of the levels -- the numerator df ``df_between`` is then
+    smaller for that feature and ``n_groups_observed`` says how many levels
+    took part; ``partial=False`` tests only features observed in every level,
+    which is what limma does.  ``missing="raise"`` refuses a matrix with NaN.
 
     Answers **"does the mean differ anywhere across the K levels of
     ``condition_column``?"** as a single moderated F-statistic per
@@ -761,11 +1085,16 @@ def diff_exp_anova(
     resulting DataFrame to those consumers.
     """
     # Deferred to avoid a circular import at module load.
+    from alphaphos.stats._observed import check_block_args, check_missing_args
     from alphaphos.stats.design import design_matrix
     from alphaphos.stats.linear_model import lm_fit, moderated_f_test
 
+    check_missing_args(missing, min_obs_per_group)
+    check_block_args(block_column, block_model, block_correlation)
     settings = _resolve_joint_settings(advanced)
     _validate_frame(adata, condition_column=condition_column, covariates=covariates, layer=layer)
+    if block_column is not None and block_column not in adata.obs.columns:
+        raise KeyError(f"block_column {block_column!r} not in adata.obs")
     _refuse_double_batch_correction(adata, covariates=covariates, layer=layer)
     obs = adata.obs
     levels = sorted(obs[condition_column].astype(str).unique())
@@ -774,15 +1103,16 @@ def diff_exp_anova(
     _warn_on_small_groups(adata, condition_column, levels)
 
     X = _get_matrix(adata, layer=layer)
-    _validate_no_nan(X, layer=layer)
+    has_missing = _has_missing(X, layer=layer, missing=missing)
     _validate_log_scale(X, layer=layer)
 
+    random_block = block_column is not None and block_model == "random"
     dm = design_matrix(
         adata,
         condition_column=condition_column,
         covariates=covariates,
+        block_column=None if random_block else block_column,
     )
-    fit = lm_fit(X, dm.frame.to_numpy(), coefficient_labels=dm.coefficient_labels)
 
     # Contrast matrix: every non-reference condition minus the reference.
     # Joint F across these K-1 contrasts is the ANOVA "any differs" test.
@@ -795,14 +1125,48 @@ def diff_exp_anova(
         C[idx, j] = 1.0
         C[ref_idx, j] = -1.0
 
-    result = moderated_f_test(
-        fit, contrasts=C, var_names=list(adata.var_names), trend=settings["trend"]
-    )
-    result.attrs["condition_column"] = condition_column
+    if has_missing or random_block:
+        from alphaphos.stats._observed import anova_table, check_group_sizes, run_observed
+
+        labels = obs[condition_column].astype(str).to_numpy()
+        check_group_sizes(labels, levels, min_obs_per_group)
+        run = run_observed(
+            X,
+            dm,
+            labels,
+            C,
+            [f"{other}-{ref_coef}" for other in other_coefs],
+            trend=settings["trend"],
+            min_obs_per_group=min_obs_per_group,
+            block=_block_labels(adata, block_column) if random_block else None,
+            joint_test=True,
+            block_correlation=block_correlation,
+        )
+        result = anova_table(run, adata.var_names, partial=partial)
+        result.attrs["partial"] = bool(partial)
+        engine = "observed"
+    else:
+        fit = lm_fit(X, dm.frame.to_numpy(), coefficient_labels=dm.coefficient_labels)
+        result = moderated_f_test(
+            fit, contrasts=C, var_names=list(adata.var_names), trend=settings["trend"]
+        )
+        engine = "complete"
     result.attrs["condition_levels"] = tuple(levels)
     result.attrs["reference_level"] = dm.reference_level
-    result.attrs["covariates"] = tuple(covariates or ())
-    return result
+    return _stamp(
+        result,
+        analysis="moderated_f",
+        engine=engine,
+        adata=adata,
+        condition_column=condition_column,
+        levels=levels,
+        covariates=covariates,
+        block_column=block_column,
+        block_model=block_model,
+        layer=layer,
+        trend=settings["trend"],
+        imputation=_imputed_input(adata, layer, caller="diff_exp_anova"),
+    )
 
 
 def anova_hits(

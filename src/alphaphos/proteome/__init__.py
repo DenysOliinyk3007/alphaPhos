@@ -40,7 +40,7 @@ from alphaphos.proteome.detect import ReportFormat, detect_report_format
 from alphaphos.proteome.io_diann_short import read_diann_pg_matrix
 from alphaphos.proteome.io_long import read_spectronaut_long
 from alphaphos.proteome.io_short import read_spectronaut_short
-from alphaphos.proteome.pairing import phospho_over_proteome
+from alphaphos.proteome.pairing import match_runs_by_well, phospho_over_proteome, well_id
 
 __all__ = [
     "read_spectronaut_short",
@@ -50,6 +50,8 @@ __all__ = [
     "ReportFormat",
     "collapse_proteome",
     "phospho_over_proteome",
+    "match_runs_by_well",
+    "well_id",
     "contaminant_fraction",
     "drop_contaminant_proteins",
     "protein_contaminant_mask",

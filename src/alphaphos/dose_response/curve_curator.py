@@ -30,6 +30,7 @@ for CurveCurator).
 from __future__ import annotations
 
 import logging
+import numbers
 import subprocess
 import sys
 from pathlib import Path
@@ -197,8 +198,9 @@ def _build_toml(
     curves_file = output_dir / "curves.txt"
     decoys_file = output_dir / "decoys.txt"
 
-    if isinstance(treatment_time, (int, float)):
-        treatment_time_str = f"{int(treatment_time)} min"
+    if isinstance(treatment_time, numbers.Real) and not isinstance(treatment_time, bool):
+        # ":g" keeps a fractional time (2.5 -> "2.5 min") and drops ".0".
+        treatment_time_str = f"{float(treatment_time):g} min"
     else:
         treatment_time_str = str(treatment_time)
 

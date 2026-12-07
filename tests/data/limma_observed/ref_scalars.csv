@@ -1,0 +1,8 @@
+name,value
+const_df_prior,13.4210561684
+trend_df_prior,Inf
+newconst_df_prior,8.921688711928
+newtrend_df_prior,10.93992668311
+consensus_correlation,0.5639574206719
+c_df_prior,9.984491981425
+limma_version,3.66.0

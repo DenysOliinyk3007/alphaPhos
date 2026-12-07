@@ -344,7 +344,10 @@ def gsea(
         Site-level ranking metric (e.g. limma t-statistic or log2FC).
         Series indexed by site_id (``Protein_AApos``).  Sign matters:
         positive = up in condition of interest.  Ties are broken by
-        original order.  **Ids must be unique**: multiplicity variants of
+        original order.  ``NaN`` entries -- sites the differential test
+        could not test -- are left out, so the universe is the tested
+        sites; their number is logged and kept in
+        ``result.attrs["n_dropped_nan"]``.  **Ids must be unique**: multiplicity variants of
         one site (``...|M1`` / ``...|M2``) canonicalise to the same id and
         must be aggregated first (e.g. keep the largest ``|stat|`` per
         site, as :func:`alphaphos.enrichment.kinase_activity` does);
@@ -394,10 +397,20 @@ def gsea(
         ranked_stats = pd.Series(ranked_stats)
     if ranked_stats.empty:
         raise ValueError("ranked_stats is empty")
-    if ranked_stats.isna().any():
-        raise ValueError(
-            f"{int(ranked_stats.isna().sum())} NaN values in ranked_stats; "
-            "drop them or impute before calling gsea()"
+    n_dropped_nan = int(ranked_stats.isna().sum())
+    if n_dropped_nan:
+        # A differential test on observed values leaves NaN for sites it could
+        # not test.  They carry no ranking information; filling them with 0
+        # would enlarge the universe and change every enrichment score.
+        ranked_stats = ranked_stats.dropna()
+        if ranked_stats.empty:
+            raise ValueError("ranked_stats holds only NaN: no site was tested.")
+        logger.info(
+            "gsea: %d of %d ranked statistics are NaN (sites not tested) and are left out; "
+            "the universe is the %d tested sites.",
+            n_dropped_nan,
+            n_dropped_nan + len(ranked_stats),
+            len(ranked_stats),
         )
     dup = ranked_stats.index.astype(str).duplicated()
     if dup.any():
@@ -480,6 +493,8 @@ def gsea(
         result = _apply_fdr(result, method=fdr_method, per_library=fdr_per_library)
         result = result.sort_values(["fdr", "p_value"]).reset_index(drop=True)
     result.attrs["skipped_sets"] = skipped
+    result.attrs["n_dropped_nan"] = n_dropped_nan
+    result.attrs["n_universe"] = n_universe
     return result
 
 

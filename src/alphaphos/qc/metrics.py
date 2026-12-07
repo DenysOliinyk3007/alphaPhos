@@ -35,7 +35,8 @@ def compute_pipeline_waterfall(adata: ad.AnnData) -> pd.DataFrame:
     Returns
     -------
     pd.DataFrame with columns ``stage`` (str), ``n_rows`` (int),
-    ``dropped`` (int — drop count vs previous stage), ``pct_dropped``.
+    ``dropped_from_prev`` (int — drop count vs previous stage),
+    ``pct_dropped_from_prev`` (percent of the previous stage, 2 decimals).
     """
     source = adata.uns.get("source_attrs", {}) or {}
     stages = [
@@ -187,7 +188,16 @@ def compute_n_classI_per_sample(
     *,
     classI_cutoff: float = 0.75,
 ) -> pd.DataFrame:
-    """Per-sample count of Class I-localized sites (loc >= classI_cutoff)."""
+    """Per-sample count of Class I-localized sites (loc >= classI_cutoff).
+
+    Returns
+    -------
+    pd.DataFrame with columns ``sample``, ``n_classI``, ``n_present`` (sites
+    with a localization value in the sample) and ``fraction_classI``
+    (``n_classI / n_present``, 4 decimals; 0 when nothing is present).
+    Without a ``localization`` layer: an empty frame with the first three
+    columns.
+    """
     if "localization" not in adata.layers:
         return pd.DataFrame(columns=["sample", "n_classI", "n_present"])
     loc = np.asarray(adata.layers["localization"], dtype=float)
@@ -211,13 +221,16 @@ def compute_n_classI_per_sample(
 def compute_per_condition_cv_by_aa(adata: ad.AnnData) -> pd.DataFrame:
     """Per-condition CV (within-replicates), stratified by site_aa (S/T/Y).
 
-    For each (condition, site, AA), computes CV = stdev(linear-space) /
-    mean(linear-space). adata.X is log2 → exponentiated before CV. Returns
-    one row per (condition, site, site_aa).
+    For each condition and site, computes CV = stdev(linear-space) /
+    mean(linear-space). adata.X is log2 → exponentiated before CV.
+    Conditions with fewer than two samples and sites without a finite CV
+    (seen in fewer than two replicates) are left out.
 
     Returns
     -------
-    pd.DataFrame with columns ``condition``, ``site_aa``, ``cv``.
+    pd.DataFrame with columns ``condition``, ``site_aa``, ``cv``: one row per
+    condition and site.  The site itself is not identified in the output;
+    the table is meant for the distribution of CVs per residue.
     """
     if "condition" not in adata.obs.columns or "site_aa" not in adata.var.columns:
         return pd.DataFrame(columns=["condition", "site_aa", "cv"])
@@ -259,6 +272,7 @@ def compute_replicate_correlation(adata: ad.AnnData) -> pd.DataFrame:
     Returns
     -------
     pd.DataFrame (n_samples × n_samples) of Pearson r, indexed/columned by sample.
+    A pair of samples with fewer than 10 shared sites has ``NaN``.
     """
     X = np.asarray(adata.X, dtype=float)  # (n_obs, n_sites)
     # Compute sample × sample correlation

@@ -43,7 +43,7 @@ adata.uns["wilson_filter"]     -- present when strategy="wilson" or apply_wilson
 
 The samples-as-obs orientation is deliberate. It's the opposite of some phospho tools (Perseus rows = features, columns = samples), and it matches every scverse tool downstream (`scanpy.pl.*`, `mudata`, `sklearn` estimators, `plotly.express`). Two-line rule: **anything you'd loop over goes into `.obs`. Anything you'd summarize per feature goes into `.var`.**
 
-Multiple representations of the same intensity matrix live in **layers**, not in separate AnnDatas. When `ap.impute_hybrid` fills missing values, it writes to `adata.layers["intensity_log2"]` and leaves `adata.X` unchanged — that's how downstream code can distinguish "the observed matrix" from "the imputed matrix" without keeping two objects around. Every alphaPhos imputer respects this convention.
+Multiple representations of the same intensity matrix live in **layers**, not in separate AnnDatas. An imputer is the one step that overwrites the canonical matrix: `ap.impute_hybrid(adata)` fills `adata.layers["intensity_log2"]` and mirrors it into `adata.X`, in place unless you pass `copy=True`. So that downstream code can still tell a measurement from a filled-in number, every alphaPhos imputer marks the cells it filled in `adata.layers["is_imputed"]` and records the method in `adata.uns["alphaphos"]["imputation"]`; the differential tests and the on/off table read that mark (see [imputation](modules/preprocess/imputation.md#what-imputation-leaves-behind)).
 
 **Provenance is not optional.** Every pipeline step that changes the matrix stamps its parameters and result-counts into `adata.uns`. When a reviewer asks "what filter did you apply?", the answer is a one-liner:
 
@@ -114,7 +114,7 @@ Empirical validation: cardio (n=69, patient × disease × region) — Wilson at 
 - The `global_max` classical filter (any single Class-I measurement retains the site) barely filters anything (~94% retained).
 - `mean_loc_prob >= 0.75` sits in the middle but doesn't correct for sample size — a site with `k = 5/5` Class-I measurements looks identical to a site with `k = 100/100`.
 
-The Wilson lower bound resolves this: it rejects `5/5` at `p_lb = 0.57` and accepts `100/100` at `p_lb = 0.96`. `ap.recommend_pipeline` prescribes `strategy="wilson"` with `wilson_threshold="auto"` at `n ≥ 100`. The auto path elbow-detects on the retention curve within a cohort-size-informed range (`[0.30, 0.55]` for this regime).
+The Wilson lower bound resolves this: `5/5` gets `p_lb = 0.62` and `100/100` gets `p_lb = 0.98`, so a threshold between the two keeps the second and drops the first. (`wilson_lower_bound` computes the Jeffreys interval, which is close to the Wilson score interval; the Wilson score bounds proper would be 0.57 and 0.96.) `ap.recommend_pipeline` prescribes `strategy="wilson"` with `wilson_threshold="auto"` at `n ≥ 100`. The auto path elbow-detects on the retention curve within a cohort-size-informed range (`[0.30, 0.55]` for this regime).
 
 **Imputation**: PIMMS-DAE is the default for visualization at this scale. KNN still works — at `n = 100`, KNN's ~1-minute runtime is fine — but PIMMS-DAE is 10-30× faster and matches or beats it in MAE on our benchmarks. For DE, still no imputation.
 
@@ -170,7 +170,7 @@ Imputation-then-DE is the classical Perseus workflow. It has a well-known failur
 
 Both tables get reported. Total hits from a paper using this pipeline are the union — but the reader can see which came from a real fold-change and which came from a presence/absence pattern.
 
-Downstream tools that need a fully-imputed matrix (PCA, UMAP, clustering, some ML) can still call `ap.impute_pimms(adata)` or KNN — the imputer runs on a copy, and the imputed layer is separate from `adata.X`. Provenance stays clean.
+Downstream tools that need a fully-imputed matrix (PCA, UMAP, clustering, some ML) can still call `ap.impute_pimms(adata)` or KNN. Pass `copy=True` to keep the measured object untouched — by default the imputers work in place and overwrite both the layer and `adata.X`. Either way the filled cells are marked in `layers["is_imputed"]`, so a later differential test on the imputed object says in its result (and in `ap.methods_text`) that imputed values were tested.
 
 ### 3.2 Aggregation: sum in linear space (default)
 

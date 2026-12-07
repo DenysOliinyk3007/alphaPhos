@@ -178,6 +178,8 @@ SAMPLE_CHANNEL_SEP = "::"
 LAYER_INTENSITY_LOG2 = "intensity_log2"
 LAYER_LOCALIZATION = "localization"
 LAYER_INTENSITY_LOG2_PRECOMBAT = "intensity_log2_precombat"
+# True where an imputer replaced a missing value (any imputer, any layer).
+LAYER_IS_IMPUTED = "is_imputed"
 
 
 # ---------------------------------------------------------------------------
@@ -187,6 +189,7 @@ LAYER_INTENSITY_LOG2_PRECOMBAT = "intensity_log2_precombat"
 UNS_ALPHAPHOS = "alphaphos"
 UNS_SOURCE_ATTRS = "source_attrs"
 UNS_BATCH_CORRECTION = "batch_correction"
+UNS_IMPUTATION = "imputation"
 
 
 # ---------------------------------------------------------------------------

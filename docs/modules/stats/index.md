@@ -1,27 +1,33 @@
 # `alphaphos.stats`
 
-Differential testing on a site-level `AnnData`: limma-style moderated t and F tests,
-plus a detection ("on/off") layer that keeps imputation-driven artefacts out of the
-p-value table.
+Differential testing on a site-level `AnnData`: limma-style moderated t and F tests that
+work on the measured values (no imputation needed), repeated-measures designs, adjustment
+for the protein level, a detection ("on/off") test for sites that are present in one group
+only, and the diagnostics to check that the p-values of *your* design can be trusted.
 
 | Function | Question it answers | Backend |
 | --- | --- | --- |
-| [`diff_exp_limma`](#diff_exp_limma) | Two groups: is site *g* different between treatment and control? | inmoose (`lmFit → contrasts_fit → eBayes → topTable`) |
-| [`diff_exp_limma_contrasts`](#diff_exp_limma_contrasts) | Several named pairwise contrasts on **one** joint fit | alphaPhos clean-room Smyth 2004 stack (`joint=True`, default) or an inmoose loop (`joint=False`) |
+| [`diff_exp_limma`](#diff_exp_limma) | Two groups: is site *g* different between treatment and control? | complete matrix: inmoose (`lmFit → contrasts_fit → eBayes → topTable`); matrix with `NaN`: alphaPhos fit on observed values |
+| [`diff_exp_limma_contrasts`](#diff_exp_limma_contrasts) | Several named pairwise contrasts on **one** joint fit; fixed or random block | alphaPhos clean-room stack (`joint=True`, default) or an inmoose loop (`joint=False`) |
 | [`diff_exp_anova`](#diff_exp_anova) | Does the mean differ *anywhere* across K levels? (moderated F) | clean-room stack |
-| [`anova_hits`](#anova_hits) | Split an F-test table into `(hits, background)` for ORA | -- |
-| [`on_off_detection`](#on-off-detection) | Which sites are *present in one group and absent in the other*? | counts, no p-values |
-| [`annotate_imputed_provenance`](#on-off-detection) | Which limma hits rest on imputed values? | counts |
-| [`diff_exp_limma_observed_only`](#diff_exp_limma_observed_only) | Headline two-group flow: on/off → strict completeness → impute → limma → provenance | inmoose |
+| [`anova_hits`](#diff_exp_anova) | Split an F-test table into `(hits, background)` for ORA | -- |
+| [`diff_exp_protein_adjusted`](#protein-adjustment) / [`adjust_for_protein`](#protein-adjustment) | Does the site change *beyond* its protein? | combines two fits |
+| [`on_off_detection`](#onoff-detection) | Which sites are *present in one group and absent in the other*? | counts + Fisher's exact test |
+| [`annotate_imputed_provenance`](#onoff-detection) | Which hits of an imputed analysis rest on imputed values? | counts |
+| [`diff_exp_limma_observed_only`](#diff_exp_limma_observed_only) | Two-group flow: on/off → strict completeness → impute → limma → provenance | inmoose |
+| [`p_value_diagnostics`](#diagnostics) | Does the p-value histogram of a result look healthy? | Storey π₀ |
+| [`calibration_check`](#diagnostics) | Does this test, on this design, keep its level when nothing differs? | label permutation by experimental unit |
+| [`methods_text`](#methods-paragraph) | The Methods paragraph for a result table | from the table's provenance |
 | [`design_matrix`](#design_matrix) | Typed `~ 0 + condition + covariates (+ block)` design with provenance | -- |
 
-`inmoose` + `patsy` come with `pip install "alphaPhos[stats]"`; the clean-room stack
-(`diff_exp_limma_contrasts(joint=True)`, `diff_exp_anova`) needs only numpy/scipy.
+`inmoose` + `patsy` come with `pip install "alphaPhos[stats]"` and are needed only for the
+two-group test on a complete matrix and for `joint=False`; everything else runs on
+numpy / scipy.
 
 ## Scientific basis
 
 All tests are **moderated** (Smyth 2004): the per-site residual variance is shrunk toward a
-prior estimated from all sites (`fitFDist` → `s0²`, `df0`), which stabilises inference at the
+prior estimated from all sites (`s0²`, `df0`), which stabilises inference at the
 `n = 3` per condition typical for phospho. By default the prior is **intensity-dependent**
 (*limma-trend*, Law 2014): `s0²` follows a natural cubic spline in the site's average
 log-intensity. MS residual variance falls steeply with intensity — on the EGF HeLa series the
@@ -33,12 +39,118 @@ The design is the no-intercept parameterisation `~ 0 + condition + covariate_1 +
 each condition level is one coefficient and a contrast is simply
 `condition[treatment] − condition[control]`.
 
+### Missing values: tested on what was measured
+
+Phosphosite matrices are 30-75 % missing. A fit that needs a complete matrix forces
+imputation before testing, and imputed values then enter the test as if they had been
+measured. Since 0.25.1 every entry point fits each site **on the samples in which it was
+observed** (`missing="observed"`, the default), as R limma does for a matrix with `NA`:
+
+- every site has its own residual degrees of freedom (`df_residual`) and its own standard
+  error; the empirical-Bayes prior is estimated from variances with unequal df;
+- a site is tested for a contrast when it was observed at least `min_obs_per_group` times
+  (default 2) in **both** compared groups; otherwise its statistics are `NaN` — it is *not
+  tested*, not "not significant". Those sites belong to [`on_off_detection`](#onoff-detection);
+- `fdr` is Benjamini-Hochberg over the tested sites;
+- `n_observed_treatment` / `n_observed_control` say what each test rests on.
+
+`missing="raise"` restores the behaviour before 0.25.1 (a matrix with `NaN` is refused). A
+complete matrix gives the same numbers on both paths.
+
+Where the fit differs from limma, on purpose:
+
+- **Standard errors are exact for every missingness pattern.** limma's `contrasts.fit`
+  reuses one correlation matrix for all features and is documented as approximate when
+  values are missing and the design is not orthogonal (covariates, blocks). On a 3-group +
+  batch design with ~35 % missing values its standard errors were off by more than 5 % for
+  36 % of the features.
+- **A contrast the observed samples cannot identify is `NaN`.** With a treatment-coded
+  design limma still prints a number: when the reference group is entirely missing,
+  "groupB" silently becomes the mean of B.
+- **The F-test uses each feature's own covariance of the contrasts**, and with
+  `partial=True` tests a feature on the levels in which it was observed (limma gives no F
+  as soon as one coefficient is missing).
+
 ### Validation
 
-The clean-room stack was checked against inmoose's limma port on 2- and 3-group designs
-(synthetic, and 12,029 complete sites of the EGF HeLa series), with the constant and the
-trended prior: `log2fc` identical, moderated t, prior `df0` / per-site `s0²` and F identical
-to ~1e-9 or better (`tests/unit/test_stats_moderated.py`, `test_stats_review.py`).
+*Against R limma 3.66.0.* Estimates, standard errors, residual and prior degrees of freedom,
+moderated t and p-values agree to 1e-8 or better on group, covariate and block designs with
+missing values, wherever limma's own numbers are exact; the within-block consensus
+correlation agrees to 1e-6 (`tests/unit/test_stats_observed.py`). The reference values are stored in
+`tests/data/limma_observed/` and regenerated by `docs/benchmark/limma_observed_reference.R`;
+the tests need no R. The implementation is clean-room: written from the published methods,
+compared with limma as a black box.
+
+*Against inmoose's limma port* on complete 2- and 3-group designs (synthetic, and 12,029
+complete sites of the EGF HeLa series), with the constant and the trended prior: `log2fc`
+identical, moderated t, prior `df0` / per-site `s0²` and F identical to ~1e-9 or better
+(`tests/unit/test_stats_moderated.py`, `test_stats_review.py`).
+
+*Null calibration with missing values* (simulation,
+`docs/benchmark/calibration_benchmark.py de-sim`): 10 × 6,000 sites whose variance falls
+with intensity. The level is read from data without any difference between the groups; for
+the last two columns 600 sites differ by one log2 unit. Every cell gives three analyses:
+**the test on observed values (the default)** / filter, hybrid imputation, test / filter, KNN
+imputation, test. "Filter" keeps the sites with at least 70 % valid values in one of the
+groups, the common practice before imputation.
+
+| Design; missing values | unchanged sites at p < 0.05 | false among the hits at FDR 5 % | true sites found (of 600) |
+| --- | --- | --- | --- |
+| 3 vs 3; low values lost, plus 10 % at random (34 % missing) | 4.9 / 6.0 / 6.1 % | 5.7 / 9.4 / 11.0 % | 145 / 126 / 162 |
+| 4 vs 4; same | 5.0 / 5.3 / 5.8 % | 4.3 / 5.9 / 8.0 % | 240 / 196 / 232 |
+| 6 vs 6; same | 5.1 / 5.5 / 5.2 % | 4.5 / 5.8 / 7.6 % | 337 / 281 / 311 |
+| 10 vs 10; same | 5.1 / 5.2 / 5.0 % | 4.5 / 4.8 / 6.7 % | 428 / 349 / 388 |
+| 6 vs 6; 30 % at random | 4.9 / 6.0 / 5.4 % | 4.7 / 8.4 / 8.6 % | 375 / 195 / 253 |
+| 6 vs 6; 60 % at random | 4.9 / 15.2 / 11.5 % | 3.9 / 44 / 32 % | 94 / 18 / 22 |
+| 3 vs 3; detection limit one log2 unit higher in one group (40 % missing) | 4.9 / 6.9 / 6.4 % | 5.4 / 10.3 / 16.9 % | 135 / 114 / 136 |
+| 6 vs 6; same | 5.3 / 6.4 / 5.6 % | 4.6 / 7.2 / 11.8 % | 298 / 244 / 258 |
+| 40 vs 40; same | 6.5 / 7.7 / 6.9 % | 7.8 / 12.2 / 9.3 % | 496 / 372 / 369 |
+
+Where both groups lose values by the same rule, the test on observed values kept its level
+(4.9-5.1 %) and its FDR (3.9-5.7 % at a nominal 5 %), with a third and with 60 % of the values
+missing. It found more true sites than hybrid imputation in every scenario, and more than
+KNN imputation except at 3 vs 3, where KNN found as many or more with 11-17 % false hits.
+Filter, impute, test gave 5.0-6.1 % and 4.8-11 % false hits with a third of the values
+missing, and broke down with 60 % missing at random. With `min_obs_per_group` 1 or 3, and
+with the constant prior, the level of the test on observed values was 4.7-5.3 %.
+
+When one group loses its low values earlier than the other -- a higher detection limit,
+from less material or another batch -- the observed means differ although the true values
+do not, and no analysis of observed or imputed values repairs that. For the test on
+observed values the excess grew with the group size:
+4.9 % (3 vs 3), 5.3 % (6 vs 6) and 6.5 % (40 vs 40)
+of the unchanged sites at p < 0.05, and 7.8 % false hits at 40 vs 40. Check that the share
+of missing values is similar in the groups before reading small effects near the detection
+limit of a large cohort.
+
+`tests/unit/test_stats_observed.py` (`TestCalibration`) pins level and FDR on one such data
+set.
+
+*Null calibration on real data* (a patient cohort with several samples per patient; every
+split of the patients of one disease group into two halves: 115 comparisons in which
+nothing differs):
+
+| Analysis | sites at p < 0.05 | comparisons with FDR hits | most hits in one comparison |
+| --- | --- | --- | --- |
+| samples treated as independent replicates | 7.6 % | 38 % | 76 |
+| one value per patient (mean of its samples) | 5.9 % | 10 % | 5 |
+| **random patient block** (`block_model="random"`) | **4.2 %** | 16 % | 2 |
+| *only sites observed in at least half of the samples:* | | | |
+| samples as independent, observed values | 8.4 % | 43 % | 103 |
+| samples as independent, hybrid imputation first | 8.0 % | 29 % | 177 |
+| random patient block | 4.1 % | 15 % | 2 |
+
+The within-patient correlation was 0.40-0.46. Counting two samples of one patient as two
+replicates is what costs the level here, with or without imputation; the random block keeps
+it. Neither remedy is exact in the far tail: a comparison without a difference should show
+a hit at FDR 5 % in at most 5 % of the cases, and the block model did in 16 %, the
+per-patient mean in 10 % -- with at most 2 and 5 sites. The same check on your own cohort
+(it reads local files and sends nothing):
+
+```bash
+python docs/benchmark/calibration_benchmark.py null-splits cohort.h5ad out.json \
+    --group-column disease --unit-column patient --covariate region --max-splits 1000
+```
 
 **Statistical audit** (EGF HeLa, 12,029 complete sites, 3 vs 3, 2026-09-13):
 
@@ -51,10 +163,9 @@ to ~1e-9 or better (`tests/unit/test_stats_moderated.py`, `test_stats_review.py`
 - Spike-ins (10% of sites changed): empirical FDR **0.050** at |log2FC| = 1 and 0.023 at 0.6,
   nominal 0.05; power 0.64 vs 0.42 for a Student t at effect 1.
 - Impute-everything-then-test produced 1,913 hits of which 30% were imputed-driven, with twice
-  the effect size and a 3:1 "up" skew; `diff_exp_limma_observed_only` reports those as
-  detection events instead (see below).
+  the effect size and a 3:1 "up" skew.
 
-One deliberate difference: the **F p-value** follows limma,
+One deliberate difference to inmoose: the **F p-value** follows limma,
 `pf(F, rank(C), df_prior + df_residual)`. inmoose 0.9.1's `classifyTestsF` returns
 `df2 = inf` and therefore reports the chi-square limit, which is anti-conservative
 (Δp up to 0.05 on the test data). This is why `joint=True` is the default for multi-contrast
@@ -63,10 +174,9 @@ work and why `diff_exp_anova` does not use inmoose.
 ## Conventions shared by all functions
 
 - **Input**: `AnnData (n_samples, n_sites)`; the tested `layer` (default
-  `"intensity_log2"`, `None` = `.X`) must be **log-scale** (median < 30 is enforced) and
-  **NaN-free** in the samples used — run [`filter_by_completeness`](../preprocess/filter.md)
-  and [`impute_hybrid`](../preprocess/imputation.md) first, or use
-  `diff_exp_limma_observed_only`.
+  `"intensity_log2"`, `None` = `.X`) must be **log-scale** (median < 30 is enforced).
+  `NaN` marks a value that was not measured; no filtering or imputation is required first.
+  A sparse matrix and `±inf` are refused with a message (a sparse 0 is not a measurement).
 - **Levels are compared as strings**; `comparison=("2", "1")` works on an integer-coded
   `obs` column. Special characters (`EGF+`, `1uM`, `KO/WT`, spaces) are fine: levels are
   sanitised to identifiers internally (`x_1uM`, `KO_WT`), your original labels are what you
@@ -78,23 +188,41 @@ work and why `diff_exp_anova` does not use inmoose.
   bool columns raise** — a batch coded `1, 2, 3` would otherwise be fit as a linear trend.
   Cast explicitly: `.astype(str)` for a factor, `.astype(float)` for a continuous covariate.
 - **Guards** (all entry points): unique `var_names`; no NaN condition labels; a covariate
-  perfectly confounded with the condition raises "rank-deficient"; groups with fewer than 3
-  samples log a warning; and the **double-correction guard** (below).
+  perfectly confounded with the condition raises "rank-deficient"; a level compared with
+  itself raises; groups with fewer than 3 samples log a warning; and the
+  **double-correction guard** (below).
 - **Output**: one `DataFrame` per contrast, indexed by `adata.var_names` in input order.
+  Rows of sites that could not be tested are kept, with `NaN` statistics.
+- **Provenance**: every table carries `attrs` with the analysis (`moderated_t` /
+  `moderated_f`), the engine, design columns, group sizes, the number of features and the
+  alphaPhos version; [`methods_text`](#methods-paragraph) turns them into a paragraph.
+- **Imputed input is recorded.** When the tested matrix holds values that an alphaPhos
+  imputer filled in (marked in `layers["is_imputed"]`, see
+  [what imputation leaves behind](../preprocess/imputation.md#what-imputation-leaves-behind)),
+  `attrs["imputation"]` gives the methods and the number and share of imputed values among
+  the tested ones, a line is logged, and the methods paragraph states it. It is `None` when
+  no tested value was imputed.
 
 | Column | `diff_exp_limma` | `diff_exp_limma_contrasts(joint=True)` | `diff_exp_anova` |
 | --- | --- | --- | --- |
-| `log2fc`, `se`, `t_stat`, `p_value`, `fdr` (BH across sites) | ✓ | ✓ | -- |
-| `B` (log-odds) | ✓ | -- | -- |
+| `log2fc`, `se`, `t_stat` | ✓ | ✓ | -- |
+| `p_value`, `fdr` (BH across tested sites) | ✓ | ✓ | ✓ |
+| `B` (log-odds) | complete matrix only | -- | -- |
 | `ave_expr` | ✓ | ✓ | -- |
-| `df_moderated` | -- | ✓ | ✓ |
+| `df_moderated`, `prior_variance` | with `NaN` in the matrix | ✓ | ✓ |
+| `df_residual` | with `NaN` in the matrix | with `NaN` or a random block | with `NaN` or a random block |
+| `n_observed_treatment`, `n_observed_control` | with `NaN` in the matrix | with `NaN` or a random block | -- |
 | `F`, `df_between` | -- | -- | ✓ |
+| `n_groups_observed` | -- | -- | with `NaN` or a random block |
+
+`df_moderated` is `NaN` on rows that were not tested.
 
 ## `diff_exp_limma`
 
 ```python
 ap.diff_exp_limma(adata, *, condition_column, comparison, covariates=None,
-                  layer="intensity_log2", advanced=None) -> pd.DataFrame
+                  layer="intensity_log2", advanced=None,
+                  missing="observed", min_obs_per_group=2) -> pd.DataFrame
 ```
 
 | Parameter | Default | What it does |
@@ -104,10 +232,13 @@ ap.diff_exp_limma(adata, *, condition_column, comparison, covariates=None,
 | `covariates` | `None` | Extra `.obs` columns for the design (see conventions). |
 | `layer` | `"intensity_log2"` | Layer to test; `"intensity_log2_precombat"` for the batch-as-covariate path after ComBat. |
 | `advanced` | `None` | `trend` (bool, default **True**: limma-trend prior; `False` = constant prior), `robust` (**not available** — inmoose 0.9.1 lacks it; `True` raises `NotImplementedError`), `winsor_tail_p` (pair in [0, 0.5); only meaningful with `robust`). Type-checked. |
+| `missing` | `"observed"` | `"observed"`: fit every site on the samples in which it was observed. `"raise"`: refuse a matrix with `NaN`. |
+| `min_obs_per_group` | `2` | With missing values: observations a site needs in **both** groups to be tested. 1 is limma's behaviour. |
 
 ```python
 res = ap.diff_exp_limma(adata, condition_column="condition", comparison=("EGF", "ctrl"))
-sig = res[res["fdr"] < 0.05].sort_values("log2fc", key=abs, ascending=False)
+tested = res.dropna(subset=["p_value"])
+sig = tested[tested["fdr"] < 0.05].sort_values("log2fc", key=abs, ascending=False)
 
 # with batch adjustment
 res = ap.diff_exp_limma(adata, condition_column="condition", comparison=("EGF", "ctrl"),
@@ -118,39 +249,88 @@ res = ap.diff_exp_limma(adata, condition_column="condition", comparison=("EGF", 
 
 ```python
 ap.diff_exp_limma_contrasts(adata, *, condition_column, contrasts, covariates=None,
-                            block_column=None, layer="intensity_log2", joint=True,
-                            advanced=None) -> dict[str, pd.DataFrame]
+                            block_column=None, block_model="fixed", block_correlation=None,
+                            layer="intensity_log2", joint=True, advanced=None,
+                            missing="observed", min_obs_per_group=2) -> dict[str, pd.DataFrame]
 ```
 
 `contrasts` is a list of `(treatment, control)` tuples (keys become `"trt_vs_ctrl"`) or a
 dict `{name: (treatment, control)}`.
 
 - `joint=True` (default): **one** linear model over all samples and levels
-  (+ covariates, + `block_column` as fixed effects for paired designs), the EB prior
-  (trended by default) fitted once and shared by every contrast. Only
-  `advanced={"trend": ...}` applies here; inmoose-only keys raise.
+  (+ covariates, + block), the EB prior (trended by default) fitted once and shared by every
+  contrast. Only `advanced={"trend": ...}` applies here; inmoose-only keys raise. With
+  missing values a contrast needs `min_obs_per_group` observations in each of its two
+  levels; the variance is pooled over all levels in which the site passes.
 - `joint=False`: loops `diff_exp_limma` on each two-group subset; all `advanced` keys apply;
   `block_column` is not supported (encode it as a covariate).
 
+### Repeated measures: `block_model`
+
+`block_column` names the unit that was measured more than once (patient, animal, culture).
+How it enters depends on where the condition varies:
+
+| Design | Use | Why |
+| --- | --- | --- |
+| **Paired**: every block holds all compared conditions (before / after in the same patient) | `block_model="fixed"` (default) | One coefficient per block; the comparison is made within blocks. |
+| **Condition varies between blocks**: diseased vs healthy donors, several samples per donor | `block_model="random"` | The block is a random effect. A fixed block would be confounded with the condition (the design is rank-deficient and raises). |
+| Unbalanced paired designs | either; `"random"` also recovers between-block information | |
+
+With `"random"` the within-block correlation is estimated once across all features by REML
+(limma's `duplicateCorrelation`, Smyth, Michaud & Scott 2005) and every site is fitted by
+generalised least squares at that correlation, on its observed samples.
+`result.attrs["block_correlation"]` records it. `block_correlation=` fixes it instead (as
+the `correlation` argument of limma's `lmFit`): to analyse a subset of the samples with the
+correlation of the whole experiment, or to see how much a result depends on it.
+
+Leaving the block out when the condition varies between blocks is the classic
+pseudo-replication error — two samples of one patient are not two replicates. On a patient
+cohort it nearly doubled the false positives (see Validation).
+
+Two guards protect the random block from designs it cannot handle:
+
+- **The block is determined by the model terms** (every block is its own covariate level, or
+  blocks and condition levels coincide): nothing is left to estimate the correlation from.
+  REML then drifts to a negative correlation and 88 % of null features came out significant
+  in a simulation. This raises.
+- **Fewer than 4 block-level degrees of freedom** (for example two blocks per group): the
+  correlation is poorly determined and the test is mildly liberal (≈ 9 % at p < 0.05 in
+  simulation). This logs a warning.
+
 ```python
+# paired: before / after in the same patient
 res = ap.diff_exp_limma_contrasts(
     adata, condition_column="condition",
     contrasts={"EGF5_vs_ctrl": ("EGF_5min", "ctrl"), "EGF30_vs_ctrl": ("EGF_30min", "ctrl")},
-    block_column="replicate",            # paired design
+    block_column="replicate",
 )
 res["EGF5_vs_ctrl"].attrs["prior_df"]    # shared EB prior
+
+# disease vs healthy, two tissue regions per patient
+res = ap.diff_exp_limma_contrasts(
+    adata, condition_column="disease", contrasts=[("HCM", "healthy")],
+    covariates=["region"], block_column="patient", block_model="random",
+)
+res["HCM_vs_healthy"].attrs["block_correlation"]
 ```
 
 ## `diff_exp_anova`
 
 ```python
 ap.diff_exp_anova(adata, *, condition_column, covariates=None, layer="intensity_log2",
-                  advanced=None) -> pd.DataFrame
+                  advanced=None, block_column=None, block_model="fixed",
+                  block_correlation=None, missing="observed", min_obs_per_group=2,
+                  partial=True) -> pd.DataFrame
 ```
 
-Moderated F per site for "any level differs" across all `K` levels
-(`df_between = K − 1`). The output is **unsigned**, so pair it with direction-agnostic
-downstream tools:
+Moderated F per site for "any level differs" across all `K` levels, adjusted for the
+covariates and the block. With missing values a site is tested on the levels in which it was
+observed at least `min_obs_per_group` times: with `partial=True` (default) that may be a
+subset of the levels — `df_between` is then smaller for that site and `n_groups_observed`
+says how many levels took part; `partial=False` tests only sites observed in every level,
+which is what limma does.
+
+The output is **unsigned**, so pair it with direction-agnostic downstream tools:
 
 ```python
 anova = ap.diff_exp_anova(adata, condition_column="dose")
@@ -162,37 +342,170 @@ ap.enrichment.pathway_enrichment(anova, direction="any", background=bg)
 Signed methods (`gsea`, `pathway_gsea`, `kinase_activity`) need a per-site direction —
 run `diff_exp_limma_contrasts` for those.
 
-## On/off detection
+## Protein adjustment
 
-Imputing a whole group with the MNAR down-shift and then running limma yields inflated
-fold-changes and over-confident FDR for every "on/off" site. The community convention
-(MSstats, Perseus present/absent, DEqMS) separates **detection** from **quantification**:
+A phosphosite can change because its protein changes. `diff_exp_protein_adjusted` answers
+"does the site change beyond its protein?" from a phospho and a proteome `AnnData`
+(following MSstatsPTM, Kohler et al. 2023):
 
 ```python
-on_off = ap.on_off_detection(adata_pre_imputation, condition_column="condition",
-                             comparison=("EGF", "ctrl"), min_observed_per_group=3)
-on_off["call"].value_counts()   # both / on_in_treatment / on_in_control / absent
-
-res = ap.annotate_imputed_provenance(limma_result, adata_pre_imputation,
-                                     condition_column="condition", comparison=("EGF", "ctrl"))
-res[~res["imputed_driven"]]     # headline table
+adjusted = ap.stats.diff_exp_protein_adjusted(
+    adata_phospho, adata_protein,
+    condition_column="condition", contrasts=[("EGF", "ctrl")],
+)["EGF_vs_ctrl"]
+adjusted["regulation_class"].value_counts()
 ```
 
-`call == "both"` sites are eligible for limma; `on_in_*` sites are reported as detection
-results without p-values.
+It fits the same contrasts in both data sets (same covariates, block and missing-value
+options) and combines them per site:
+
+- `log2fc = log2fc_phospho − log2fc_protein`;
+- `se² = se_phospho² + se_protein²`;
+- degrees of freedom by Welch-Satterthwaite from the two moderated df;
+- `fdr`: Benjamini-Hochberg over the sites that have a tested protein.
+
+The two objects need the same condition levels — **not** the same samples and no run
+pairing, because the two contrasts are estimated separately. (For a per-sample ratio on
+matched runs see `ap.proteome.phospho_over_proteome`.)
+
+| Column | Meaning |
+| --- | --- |
+| `log2fc`, `se`, `t_stat`, `p_value`, `fdr`, `df` | The protein-adjusted contrast (`NaN` where the site or its protein was not tested). |
+| `log2fc_phospho`, `se_phospho`, `p_value_phospho`, `fdr_phospho` | The site as measured. |
+| `log2fc_protein`, `se_protein`, `p_value_protein`, `fdr_protein`, `matched_protein` | Its protein. |
+| `regulation_class` | `site_specific` (adjusted FDR < alpha: the site changes beyond its protein) · `protein_driven` (the site changes, not beyond its protein, and the protein changes in the same direction) · `unresolved` (the site changes, the adjusted change is not significant and neither is the protein: the adjustment costs power and the data do not say which it is) · `not_regulated` · `no_protein` (no tested protein to adjust by; see `fdr_phospho`) · `not_tested`. |
+
+Sites are matched to protein rows by accession; an isoform accession (`P12345-2`) falls back
+to the canonical entry when the isoform has no row of its own, and
+`site_to_protein={site key: protein row}` overrides the matching. `adjust_for_protein`
+combines two result tables you fitted yourself.
+
+Read `unresolved` literally. The adjusted test adds the protein's uncertainty to the
+site's, so a site can lose significance without the protein explaining it.
+
+## On/off detection
+
+A site that is measured in every treated sample and in no control has no fold change — and
+imputing the missing group and running a t-test yields inflated fold changes and
+over-confident FDR. The community convention (MSstats, Perseus present/absent) separates
+**detection** from **quantification**:
+
+```python
+on_off = ap.on_off_detection(adata, condition_column="condition",
+                             comparison=("EGF", "ctrl"), min_observed_per_group=3)
+on_off["call"].value_counts()   # both / on_in_treatment / on_in_control / absent
+on_off[on_off["detection_fdr"] < 0.05]
+```
+
+- `call == "both"` sites are quantified by the moderated t-test;
+- `on_in_treatment` / `on_in_control` sites are detection events;
+- `detection_p_value` is **Fisher's exact test** on detected / not detected × group, and
+  `detection_fdr` its Benjamini-Hochberg adjustment over the sites detected in some but not
+  all samples (a site seen in every sample or in none carries no information about
+  detection; the test is conditional on the margins, so leaving those out is valid).
+
+Small groups cannot reach significance by detection alone, and the table says so:
+`provenance["min_attainable_detection_p"]` is the smallest p-value the design allows (0.1
+for 3 vs 3, 0.029 for 4 vs 4, 0.0022 for 6 vs 6). With 3 vs 3 the `call` column is a
+description, not a test.
+
+Detection is counted on measured values. Cells that an imputer filled (marked in
+`layers["is_imputed"]`) do not count, so the table is the same before and after an in-place
+imputation; `provenance["n_imputed_values_not_counted"]` says how many were set aside.
+
+`annotate_imputed_provenance(limma_result, adata_pre_imputation, ...)` flags the hits of an
+impute-then-test analysis that rest on imputed values (`imputed_driven`).
 
 ## `diff_exp_limma_observed_only`
 
 ```python
 ap.diff_exp_limma_observed_only(adata, *, condition_column, comparison,
     min_observed_per_group=3, covariates=None, layer="intensity_log2",
-    imputer="hybrid", imputer_kwargs=None, limma_advanced=None) -> (limma_result, on_off_table)
+    imputer=None, imputer_kwargs=None, limma_advanced=None) -> (limma_result, on_off_table)
 ```
 
-The headline two-group flow on a **pre-imputation** `AnnData`: on/off table → keep
-`call == "both"` → impute that subset in the tested `layer` (`"hybrid"`, `"knn"`, or `None`)
-→ `diff_exp_limma` → `annotate_imputed_provenance`. `imputed_driven` is `False` for every
-row by construction. `layer=None` cannot be combined with an imputer.
+The two-group flow of earlier versions: on/off table → keep `call == "both"` → optionally
+impute that subset in the tested `layer` (`"hybrid"`, `"knn"`; default `None` since 0.25.1)
+→ `diff_exp_limma` → `annotate_imputed_provenance`. `layer=None` cannot be combined with an
+imputer.
+
+Since `diff_exp_limma` now tests on the observed values, the imputation step is no longer
+needed for the test, and in simulation `imputer="hybrid"` (the default up to 0.25.0) did
+harm in both directions (`observed_only_hybrid` against `observed_only_None`, the same sites without
+imputation, in the output of the simulation under [Validation](#validation)):
+
+- where both groups lose values by the same rule, it made the test conservative (2.8-4.8 %
+  instead of 4.7-5.1 % of the unchanged sites at p < 0.05) and found 14-34 % fewer true
+  sites from 4 vs 4 on, 79 % fewer with 60 % of the values missing at random;
+- where one group loses its low values earlier than the other, it turned the missing
+  values into a difference: at 40 vs 40, 18.5 % of the unchanged sites at p < 0.05 and 52 % of the hits false,
+  against 6.6 % and 7.9 % without imputation.
+
+The default is therefore `imputer=None` since 0.25.1; pass `imputer="hybrid"` to reproduce
+an analysis made with an earlier version. `ap.on_off_detection` + `ap.diff_exp_limma` on the
+unimputed matrix is the recommended flow.
+
+## Diagnostics
+
+Two checks that cost a line each and answer "can I trust these p-values?" for the design at
+hand.
+
+```python
+ap.stats.p_value_diagnostics(result)            # dict: pi0, shape, histogram, ...
+```
+
+`shape` is `"signal"` (excess of small p-values over a flat remainder — the healthy
+picture), `"uniform"` (nothing detectable, no sign of a problem), `"excess_large"`
+(p-values pile up towards 1: the test is conservative or mis-specified for part of the
+features, and FDR estimates are unreliable) or `"too_few"` (< 100 tested features). `pi0`
+is Storey's estimate of the share of true nulls.
+
+```python
+check = ap.stats.calibration_check(
+    adata, condition_column="disease", comparison=("HCM", "healthy"),
+    covariates=["region"], block_column="patient", block_model="random",
+    n_permutations=20,
+)
+check.attrs["summary"]     # mean share of p < 0.05, share of relabelings with FDR hits, ...
+```
+
+`calibration_check` repeats the test with the group labels moved between the independent
+units of the experiment (`unit_column`, by default `block_column`; without either, the
+samples). Every relabeling is a comparison in which nothing differs by construction, so the
+share of p < 0.05 should be near 5 % and FDR hits should be rare. It returns one row per
+relabeling (`n_tested`, `frac_p_below_0.05`, `frac_p_below_0.01`, `n_fdr_hits`) and the
+observed result for comparison. Three schemes are chosen from the data: labels move between
+samples, between whole units (the condition is a property of the unit), or within units
+(paired designs).
+
+The unit matters. To see pseudo-replication, name the patients as `unit_column` and leave
+the block out of the model: relabelling single samples spreads every patient over both
+groups and hides the problem.
+
+```python
+# Does ignoring the patient cost the level? (yes, if the share is well above 5 %)
+ap.stats.calibration_check(adata, condition_column="disease", comparison=("HCM", "healthy"),
+                           unit_column="patient").attrs["summary"]["mean_frac_p_below_0.05"]
+```
+
+A real difference between the groups does not disappear when labels are permuted — it
+becomes extra variance — so strong true effects make the check slightly conservative. It
+detects tests that are too liberal; it does not prove that a test is exact.
+
+## Methods paragraph
+
+```python
+print(ap.stats.methods_text(result))                    # one table or the dict of contrasts
+print(ap.stats.methods_text(result, feature="protein", references=False))
+```
+
+Writes the statistical-methods paragraph from the provenance of the table(s): the model and
+its covariates, the block model with the estimated within-block correlation, the
+missing-value rule with the number of values concerned, the prior (trend or constant, prior
+df), the multiple-testing correction, group sizes, software version, and numbered
+references. It states what was done — it refuses tables that come from different analyses,
+and tables whose provenance was lost (pandas drops `attrs` in some operations; call it on
+the table as returned).
 
 ## `design_matrix`
 
@@ -205,7 +518,7 @@ Builds the `~ 0 + condition + covariates + block` frame used by the clean-room p
 returns it with provenance (`condition_levels`, `reference_level`, `condition_coefficients`,
 `level_sanitization`, `block_levels`). Rank-deficient designs raise. Useful for
 inspecting exactly what will be fit, or for custom contrast matrices with
-`alphaphos.stats.linear_model`.
+`alphaphos.stats.linear_model` / `alphaphos.stats.linear_model_observed`.
 
 ## Double-correct guard
 
@@ -222,25 +535,47 @@ See [`batch_correct_combat`](../preprocess/batch_correct.md#double-correct-guard
 
 ## Known caveats
 
+- **Values missing because they are low.** The fit on observed values is unbiased when
+  missingness does not depend on the unobserved value given the model. Intensity-dependent
+  censoring makes the observed mean of a partly censored group too high. When both groups
+  are censored by the same rule the level was kept in simulation; when one group loses its
+  low values earlier than the other, the level rises with the group size (see Validation).
+  In both cases a fold change between a fully observed and a mostly censored group is
+  underestimated. Treat those sites as detection results.
 - **inmoose 0.9.1 degenerate-variance bug**: when residual variance is identical across
   sites (synthetic data), `eBayes` fails with `df_prior = inf`; alphaPhos translates the
   raw `KeyError` into a message. Real data does not hit this.
 - **inmoose F p-value** is anti-conservative (see Validation); alphaPhos never uses it.
-- **`robust=True` is not available** on any path (inmoose 0.9.1 does not implement the
-  Phipson 2016 robust prior); it raises rather than silently running the plain estimator.
+- **`robust=True` is not available** on any path (the Phipson 2016 robust prior is not
+  implemented); it raises rather than silently running the plain estimator.
 - **Unequal within-group variances.** limma pools the variance across groups. On the EGF
   data the stimulated group is less variable (median variance ratio 0.36). With balanced
   groups the pooled moderated t remains well calibrated (see the bootstrap above); for
   strongly unbalanced designs with unequal variances, interpret borderline hits with care.
-- `block_column` enters as fixed effects (limma's "fixed block" convention), not as a
-  random effect (`duplicateCorrelation`).
+- **One correlation for all sites.** The random block uses a single consensus correlation,
+  as limma does. Sites whose own within-block correlation is much higher than the consensus
+  are tested somewhat liberally, sites with a lower one conservatively.
+- **Results depend on the order of samples only at the level of the optimiser**: reordering
+  samples changes random-block results by at most ~3e-8.
 
 ## References
 
 - Smyth 2004. *Linear models and empirical Bayes methods for assessing differential
   expression in microarray experiments.* Stat Appl Genet Mol Biol 3:Article3.
+- Smyth, Michaud & Scott 2005. *Use of within-array replicate spots for assessing
+  differential expression in microarray experiments.* Bioinformatics 21:2067–2075.
+  (`duplicateCorrelation`: the consensus within-block correlation.)
+- Law et al. 2014. *voom: precision weights unlock linear model analysis tools for RNA-seq
+  read counts.* Genome Biol 15:R29. (limma-trend.)
 - Ritchie et al. 2015. *limma powers differential expression analyses for RNA-sequencing
   and microarray studies.* Nucleic Acids Res 43:e47.
 - Phipson et al. 2016. *Robust hyperparameter estimation protects against hypervariable
   genes and improves power to detect differential expression.* Ann Appl Stat 10:946–963.
-- Behdenna et al. 2020 / inmoose — Python port of limma + ComBat used for the two-group path.
+- Kohler et al. 2023. *MSstatsPTM: statistical relative quantification of posttranslational
+  modifications in bottom-up mass spectrometry-based proteomics.* Mol Cell Proteomics
+  22:100477.
+- Storey 2002. *A direct approach to false discovery rates.* J R Stat Soc B 64:479–498.
+- Benjamini & Hochberg 1995. *Controlling the false discovery rate: a practical and powerful
+  approach to multiple testing.* J R Stat Soc B 57:289–300.
+- Behdenna et al. 2020 / inmoose — Python port of limma + ComBat used for the two-group path
+  on complete matrices.

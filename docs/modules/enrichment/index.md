@@ -7,12 +7,14 @@ Given a per-site limma output (a `pd.DataFrame` from `ap.diff_exp_limma` indexed
 
 | Question | Submodule | Function |
 | --- | --- | --- |
-| Which **kinases** are (in)activated? | [`ksea`](ksea.md) | [`kinase_activity`](ksea.md) |
+| Which **kinases** are (in)activated? (ranking) | [`ksea`](ksea.md) | [`kinase_activity`](ksea.md) |
+| Which kinases differ, **with p-values that hold**? | [`ksea`](ksea.md) | [`kinase_activity_calibrated`](ksea.md#kinase_activity_calibrated) (takes the `AnnData`, not a result table) |
 | Which **pathways** are enriched among the significant hits? | [`pathway`](pathway.md) | [`pathway_enrichment`](pathway.md) |
 | Which **pathways** move coherently (no threshold)? | [`pathway_gsea`](pathway_gsea.md) | [`pathway_gsea`](pathway_gsea.md) |
 
-All three share the same input schema (limma `diff_exp_result`), auto-parse the alphaPhos
-site keys, and stamp provenance on `result.attrs["provenance"]`.
+`kinase_activity`, `pathway_enrichment` and `pathway_gsea` share the same input schema
+(limma `diff_exp_result`), auto-parse the alphaPhos site keys, and stamp provenance on
+`result.attrs["provenance"]`.
 
 ## Which one should I use?
 
@@ -35,6 +37,64 @@ A common workflow runs all three on the same limma output and compares the top h
 `kinase_activity` fingers a kinase, `pathway_enrichment` picks up its canonical downstream
 pathway among the up-hits, and `pathway_gsea` shows the same pathway as coherently
 positive -- that's a triangulated finding worth reporting.
+
+## How far to trust the p-values
+
+Set tests ask whether the members of a set stand out against the other sites or genes. All
+the tests wrapped here compute their p-value as if the members were independent
+measurements. They are not -- substrates of one kinase and genes of one pathway move
+together between samples for reasons unrelated to the comparison -- so the nominal p-values
+are too small. How much, measured on comparisons in which nothing differs (random halves of
+the patients of one disease group of a tissue cohort; 46-115 comparisons):
+
+| Function | sets at p < 0.05 (nominal 5 %) | comparisons with a set at FDR 5 % |
+| --- | --- | --- |
+| `kinase_activity` (ULM) | 17 % | 74 % |
+| `kinase_activity_calibrated` | 4 % | 1 % |
+| site-set `gsea` on kinase-substrate sets | 14-15 % | not measured (300 permutations cannot reach it) |
+| site-set `ora` on kinase-substrate sets | 5-7 % | 20-37 % |
+| `pathway_gsea` | 7 % | 67-70 % (gseapy's FDR q-value) |
+| Kinase Library `kinase_mea` | 34 % | 94-96 % |
+| Kinase Library Fisher enrichment (`kinase_enrichment_from_diffexp`) | 8-14 % | 33-61 % |
+
+The two kinase-activity rows are from 115 comparisons and are reproduced by
+`docs/benchmark/calibration_benchmark.py null-splits`; the others are from a one-off audit
+on 46 of them, with 200-300 permutations where the method permutes (its scripts are not in
+the repository). `ora` and the Fisher enrichment were given
+the sites at nominal p < 0.01 as the hit list -- a hit list defined by FDR is almost always
+empty when nothing differs, which is the reassuring part: these two only see the false
+positives that the differential test lets through.
+
+What follows from it:
+
+- Read the output of every function except `kinase_activity_calibrated` as a **ranking** of
+  sets, and report it as such. The order is informative; "FDR < 0.05" is not evidence that
+  a set differs.
+- A hit list defined by a threshold (`pathway_enrichment`, `ora`) is only as good as the
+  differential test behind it. With a correct site-level test there are few false hits to
+  enrich in; with pseudo-replicated samples there are many (see
+  [`alphaphos.stats`](../stats/index.md#repeated-measures-block_model)).
+- The same holds for these methods in any other package: it is a property of competitive
+  set tests on correlated members (Goeman & Bühlmann 2007; Wu & Smyth 2012), not of this
+  implementation.
+
+### Sites that were not tested
+
+A differential table from data with missing values has rows without a statistic: the site
+was not observed often enough in one of the groups. These rows are not evidence of "no
+change" and are left out of every universe:
+
+- `kinase_activity` and `gsea` drop them and count them in the provenance; a table without
+  any tested site raises;
+- `pathway_enrichment` builds the phosphoproteome background from the tested rows;
+- for `ora`, pass the tested sites as background (`ap.anova_hits` does this for F-tests).
+
+### What leaves your machine
+
+`pathway_enrichment` uploads the foreground and background **gene symbols** to the Enrichr
+web service ([details](pathway.md)). Nothing else in this module sends data: `pathway_gsea`
+and the OmniPath kinase-substrate network only *download* libraries (and cache them), and
+all other functions work on local files.
 
 ## Scientific basis (one line each)
 
