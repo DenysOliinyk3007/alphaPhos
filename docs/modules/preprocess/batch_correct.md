@@ -6,7 +6,7 @@ ComBat batch-effect correction via `inmoose.pycombat`.
 differential testing: reads the canonical log2 layer (must be complete -- no NaN,
 no all-NaN sites), removes known batch effects, and writes the corrected values back
 to the same layer. The pre-correction values are copied to
-`layers["intensity_log2_precombat"]` by default, so `diff_exp_limma` can still test the
+`layers["intensity_log2_precombat"]` by default, so `diff_exp` can still test the
 raw data with a batch covariate (the statistically preferred path).
 
 ## Scientific basis
@@ -53,7 +53,7 @@ ap.batch_correct_combat(
 | `batch_column` | *required* | Column in `.obs` giving batch label per sample. Categorical; &ge; 2 levels; &ge; 2 samples per level. |
 | `covariates` | `None` | List of `.obs` columns whose variance should be **preserved** (typically the biology of interest, e.g. `["condition"]`). Categorical only. Batch column itself may **not** appear here. |
 | `layer` | `"intensity_log2"` | Which layer to correct. Correcting the canonical layer also updates `.X` (`.X == layers["intensity_log2"]` contract). `None` targets `.X` only. |
-| `keep_precombat` | `True` | Copy pre-correction values to `layers["intensity_log2_precombat"]`. Keeps the raw log2 slot available to `diff_exp_limma` for the batch-as-covariate path. |
+| `keep_precombat` | `True` | Copy pre-correction values to `layers["intensity_log2_precombat"]`. Keeps the raw log2 slot available to `diff_exp` for the batch-as-covariate path. |
 | `advanced` | `None` | Overrides for `DEFAULT_COMBAT_SETTINGS`. See below. |
 | `copy` | `False` | If `True`, mutate a fresh copy and return it. If `False`, mutate in-place and return the same object. |
 
@@ -110,10 +110,10 @@ ap.batch_correct_combat(
 
 # For statistics, use the pre-correction layer with batch as a covariate --
 # the statistically preferred path:
-result = ap.diff_exp_limma(
+result = ap.diff_exp(
     adata,
     condition_column="condition",
-    comparison=("trt", "ctrl"),
+    contrasts=("trt", "ctrl"),
     covariates=["batch"],
     layer="intensity_log2_precombat",   # <-- raw log2, pre-ComBat
 )
@@ -125,7 +125,7 @@ If you accidentally test the **ComBat-corrected layer** while also passing the b
 a limma covariate, the batch effect gets subtracted twice (once by ComBat, once by the
 linear model). The result is anti-conservative p-values (inflated false positives).
 
-`diff_exp_limma` reads `adata.uns["alphaphos"]["batch_correction"]` and **raises
+`diff_exp` reads `adata.uns["alphaphos"]["batch_correction"]` and **raises
 `ValueError`** in this case, pointing you at one of the two safe paths:
 
 - **(A) statistically preferred**: test `layer="intensity_log2_precombat"` (the raw

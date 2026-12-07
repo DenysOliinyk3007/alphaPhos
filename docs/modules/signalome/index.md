@@ -207,7 +207,7 @@ adata = ap.add_kinase_windows(adata, fasta_path="resources/fastas/human.fasta")
 ap.kinase.score_kinases(adata)  # populates adata.varm["kinase_percentile_ser_thr"] (+ raw scores)
 
 # Restrict to the regulated sites and the kinases that have confident substrates among them.
-res = ap.diff_exp_limma_observed_only(adata, condition_column="condition", comparison=("EGF", "ctrl"))[0]
+res = ap.diff_exp(adata, condition_column="condition", contrasts=("EGF", "ctrl"))
 matrix = ap.signalome.prediction_matrix_from_adata(adata, sites=res.index[res["fdr"] < 0.05])
 
 # Run signalome.  If you have a curated substrate network (OmniPath / PhosphoSitePlus),
@@ -285,7 +285,7 @@ suite).  These are packaging / API decisions:
 | Deviation | Rationale |
 | --- | --- |
 | Flat functions, no validator / interpreter / executor contract layer | ~3000 lines of PhosPy's framework isn't needed for our public-API shape.  |
-| Return `SignalomeResult` dataclass, not PhosPy's `SignalomeWorkflowResult` | Matches alphaPhos conventions (see `ap.diff_exp_limma` output pattern). |
+| Return `SignalomeResult` dataclass, not PhosPy's `SignalomeWorkflowResult` | Matches alphaPhos conventions (see `ap.diff_exp` output pattern). |
 | Use scipy Ward backend directly, skip PhosPy's exact-Python fallback | scipy is a core dep; PhosPy's pure-Python backend is a niche fallback for tiny-N cases we don't need. |
 | Cluster labels are 1-indexed downstream (module 0 = unassigned) | Removes a class of "off-by-one" bugs in module_id joins.  Internally we canonicalise 0-indexed then shift. |
 

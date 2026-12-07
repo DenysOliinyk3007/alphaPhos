@@ -92,8 +92,8 @@ All three take the differential table plus `adata.var["kinase_sequence"]` as the
 convention) or from `id_col`.
 
 ```python
-res = ap.diff_exp_limma_observed_only(adata, condition_column="condition",
-                                      comparison=("EGF", "ctrl"))[0]
+res = ap.diff_exp(adata, condition_column="condition", contrasts=("EGF", "ctrl"))
+res = res[res["p_value"].notna()]   # the tested sites; the others were seen in one group only
 seq = adata.var["kinase_sequence"]
 
 mea = ap.kinase.kinase_mea(res, seq, rank_col="t_stat")           # {"ser_thr": df, "tyrosine": df}

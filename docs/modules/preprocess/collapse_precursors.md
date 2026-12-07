@@ -142,7 +142,7 @@ The precursor-level `AnnData` is drop-in for everything after collapse:
 | `filter_by_completeness` | ✓ |
 | `impute_hybrid` / `impute_knn_site_based` | ✓ |
 | `batch_correct_combat` | ✓ |
-| `diff_exp_limma` | ✓ (indexed by precursor_key) |
+| `diff_exp` | ✓ (indexed by precursor_key) |
 | `pathway_enrichment` (ORA) | ✓ (gene extracted from key field 1) |
 | `pathway_gsea` | ✓ (gene extracted from key field 1) |
 | `kinase_activity` (KSEA) | ✓ **via `precursor_to_site_view` + `aggregate_to_site_level`** |
@@ -247,8 +247,8 @@ adata = ap.filter_by_completeness(
     adata, min_valid_frac=2/3, group_column="condition", keep_strategy="each"
 )
 adata = ap.impute_hybrid(adata)
-result = ap.diff_exp_limma(
-    adata, condition_column="condition", comparison=("trt", "ctrl"),
+result = ap.diff_exp(
+    adata, condition_column="condition", contrasts=("trt", "ctrl"),
 )
 
 # --- Pathway enrichment: works directly on precursor-keyed result ---
@@ -317,8 +317,8 @@ adata = ap.collapse_precursors(psm, condition_df=conditions)
 adata = ap.filter_by_completeness(adata, min_valid_frac=2/3,
                                   group_column="condition", keep_strategy="each")
 adata = ap.impute_hybrid(adata)
-result = ap.diff_exp_limma(adata, condition_column="condition",
-                           comparison=("trt", "ctrl"))
+result = ap.diff_exp(adata, condition_column="condition",
+                     contrasts=("trt", "ctrl"))
 
 # --- REPORTING: always aggregate to unique sites before quoting counts ---
 site_view = ap.precursor_to_site_view(adata, require_localization=0.75)
@@ -357,7 +357,7 @@ n_sig_sites = (site_result["fdr"] < 0.05).sum()
 
 - **Feature-parity contract with `collapse_sites` downstream.** Returns the
   same AnnData shape / layers / `.obs` schema, so `filter_by_completeness`,
-  `impute_hybrid`, `batch_correct_combat`, `diff_exp_limma` all work
+  `impute_hybrid`, `batch_correct_combat`, `diff_exp` all work
   unchanged.
 - **Localization drives one coarse gate, never per-cell masking.** The
   `classI_cutoff` (default 0.75) drops precursors whose PEAK localization

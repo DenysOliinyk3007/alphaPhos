@@ -27,9 +27,7 @@ from alphaphos.stats import (
     diff_exp_anova,
     diff_exp_limma,
     diff_exp_limma_contrasts,
-    diff_exp_limma_observed_only,
 )
-from alphaphos.stats.diff_exp import _HAS_STATS_DEPS
 from alphaphos.stats.linear_model import (
     contrasts_fit,
     fit_prior,
@@ -610,8 +608,9 @@ class TestPriorUnequalDf:
         post, df_total = moderate_variance(variances, residual_df=df, prior=infinite)
         np.testing.assert_allclose(post, 0.2)
         assert df_total.tolist() == [8.0, 8.0, 8.0, 8.0]
+        # The same cap with one residual df for all features (limma's eBayes, since 0.25.2).
         _, df_scalar = moderate_variance(variances[[0, 2]], residual_df=6.0, prior=infinite)
-        assert np.isinf(df_scalar).all()
+        assert df_scalar.tolist() == [12.0, 12.0]
 
     def test_rejects_bad_input(self):
         v = np.array([0.1, 0.2, 0.3, 0.4])
@@ -835,15 +834,27 @@ class TestTwoGroupEntryPoint:
         assert (adjusted.loc[both, "df_residual"] <= plain.loc[both, "df_residual"]).all()
         assert (adjusted.loc[both, "df_residual"] < plain.loc[both, "df_residual"]).mean() > 0.9
 
-    def test_observed_only_without_imputer(self):
+    def test_tested_sites_are_the_ones_on_off_detection_calls_both(self):
+        # The recipe that replaced diff_exp_limma_observed_only (removed in 0.25.2).
+        import alphaphos as ap
+
         adata = _adata(seed=5, missing=0.4)
-        result, on_off = diff_exp_limma_observed_only(
-            adata, condition_column="condition", comparison=("high", "ctrl"), imputer=None
+        on_off = ap.on_off_detection(
+            adata,
+            condition_column="condition",
+            comparison=("high", "ctrl"),
+            min_observed_per_group=3,
         )
-        assert list(result.index) == list(on_off.index[on_off["call"] == "both"])
-        assert result["p_value"].notna().all()
-        assert not result["imputed_driven"].any()
-        assert (result["df_residual"] >= 4).all()
+        result = ap.diff_exp(
+            adata,
+            condition_column="condition",
+            contrasts=("high", "ctrl"),
+            joint=False,
+            min_obs_per_group=3,
+        )
+        tested = result.index[result["p_value"].notna()]
+        assert list(tested) == list(on_off.index[on_off["call"] == "both"])
+        assert (result.loc[tested, "df_residual"] >= 4).all()
         assert "B" not in result.columns
 
 
@@ -875,7 +886,6 @@ class TestContrastsEntryPoint:
         assert "df_residual" not in table.columns
         assert table["p_value"].notna().all()
 
-    @pytest.mark.skipif(not _HAS_STATS_DEPS, reason="complete matrix: inmoose + patsy path")
     def test_per_pair_loop_passes_the_missing_value_options(self):
         adata = _adata(seed=7)
         looped = diff_exp_limma_contrasts(

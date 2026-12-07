@@ -129,7 +129,7 @@ A `pd.DataFrame`, sorted by `fdr` ascending within each `direction` + `library` 
 ```python
 import alphaphos as ap
 
-result = ap.diff_exp_limma(adata, condition_column="condition", comparison=("EGF", "ctrl"))
+result = ap.diff_exp(adata, condition_column="condition", contrasts=("EGF", "ctrl"))
 
 # Default: split up/down, phosphoproteome background
 enr = ap.enrichment.pathway_enrichment(result)

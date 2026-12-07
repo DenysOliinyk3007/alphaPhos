@@ -25,7 +25,7 @@ substrate sets are non-randomly distributed in the foreground / ranking.
 Pipeline position
 -----------------
 These run **downstream** of differential analysis (e.g.
-:func:`alphaphos.diff_exp_limma` or :func:`alphaphos.diff_exp_anova`),
+:func:`alphaphos.diff_exp` or :func:`alphaphos.diff_exp_anova`),
 using the diff_exp table plus a per-site sequence lookup as inputs.
 Complements per-site PWM prediction in ``alphaphos.kinase.library``.
 
@@ -232,7 +232,7 @@ def kinase_enrichment_from_diffexp(
     Parameters
     ----------
     diff_results
-        A differential analysis output (e.g. :func:`alphaphos.diff_exp_limma`).
+        A differential analysis output (e.g. :func:`alphaphos.diff_exp`).
         Must contain the columns named by ``id_col``, ``lfc_col``,
         ``pval_col``.
     sequence_lookup

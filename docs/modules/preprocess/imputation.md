@@ -36,7 +36,7 @@ adata.uns["alphaphos"]["imputation"]["methods"]   # ['hybrid']
 
 What reads the record:
 
-- [`ap.diff_exp_limma`](../stats/index.md) and its siblings test an imputed matrix as they
+- [`ap.diff_exp`](../stats/index.md) and its siblings test an imputed matrix as they
   are asked to, and say so: the result carries `attrs["imputation"]` (methods, number and
   share of imputed values among the tested samples) and
   [`ap.stats.methods_text`](../stats/index.md#methods-paragraph) writes it into the methods

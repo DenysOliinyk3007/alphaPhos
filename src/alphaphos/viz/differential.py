@@ -52,7 +52,7 @@ def volcano(
     log2fc_threshold: float = 1.0,
     label: Iterable[str] | None = None,
 ) -> go.Figure:
-    """Volcano plot of a ``diff_exp_limma`` / ``diff_exp_limma_contrasts`` table.
+    """Volcano plot of a ``diff_exp`` table.
 
     x = ``log2fc``, y = -log10 ``fdr``.  The y-axis is always the adjusted
     value, so the dashed horizontal line at ``fdr_threshold`` is exactly

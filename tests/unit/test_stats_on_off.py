@@ -18,19 +18,8 @@ import pytest
 pytest.importorskip("anndata")
 import anndata as ad
 
-from alphaphos.stats.on_off import (
-    annotate_imputed_provenance,
-    diff_exp_limma_observed_only,
-    on_off_detection,
-)
-
-try:  # pragma: no cover - checked via skipif below
-    import inmoose
-    import patsy
-
-    _HAS_LIMMA_DEPS = True
-except ImportError:
-    _HAS_LIMMA_DEPS = False
+from alphaphos.stats.diff_exp import diff_exp
+from alphaphos.stats.on_off import annotate_imputed_provenance, on_off_detection
 
 
 def _make_adata(
@@ -269,72 +258,47 @@ class TestAnnotateImputedProvenance:
             )
 
 
-@pytest.mark.skipif(not _HAS_LIMMA_DEPS, reason="inmoose + patsy required for limma")
-class TestObservedOnlyLimmaWrapper:
-    """End-to-end: the wrapper must exclude on/off features from limma."""
+class TestOnOffNextToTheTest:
+    """on_off_detection reports what diff_exp cannot test, without imputing.
 
-    def test_on_off_features_not_in_limma_result(self):
+    This pair replaced ``diff_exp_limma_observed_only`` (removed in 0.25.2).
+    """
+
+    def test_on_off_features_are_not_tested(self):
         adata = _make_adata(
             n_treatment=5,
             n_control=5,
             n_features=5,
             obs_pattern={
                 0: ([True] * 5, [True] * 5),
-                1: ([True] * 5, [False] * 5),  # on_in_treatment -- must be excluded
-                2: ([False] * 5, [True] * 5),  # on_in_control -- must be excluded
+                1: ([True] * 5, [False] * 5),  # on_in_treatment
+                2: ([False] * 5, [True] * 5),  # on_in_control
                 3: ([True] * 5, [True] * 5),
-                4: ([False] * 5, [False] * 5),  # absent -- must be excluded
+                4: ([False] * 5, [False] * 5),  # absent
             },
         )
-        # Add some signal to features 0 and 3 so limma has non-zero var
         adata.X[:5, 0] += 2.0
         adata.X[:5, 3] -= 2.0
         adata.layers["intensity_log2"] = adata.X.copy()
+        kwargs = {"condition_column": "condition"}
 
-        result, on_off = diff_exp_limma_observed_only(
-            adata,
-            condition_column="condition",
-            comparison=("treatment", "control"),
-            min_observed_per_group=3,
+        on_off = on_off_detection(
+            adata, comparison=("treatment", "control"), min_observed_per_group=3, **kwargs
         )
-        # On/off features are NEVER in the limma result
-        assert set(result.index).isdisjoint({"f01", "f02", "f04"})
-        # The "both" features are all present
-        assert set(result.index) == {"f00", "f03"}
-        # On/off table classifies correctly
+        result = diff_exp(adata, contrasts=("treatment", "control"), min_obs_per_group=3, **kwargs)
+
+        tested = set(result.index[result["p_value"].notna()])
+        assert tested == {"f00", "f03"} == set(on_off.index[on_off["call"] == "both"])
         assert on_off.loc["f01", "call"] == "on_in_treatment"
         assert on_off.loc["f02", "call"] == "on_in_control"
         assert on_off.loc["f04", "call"] == "absent"
-        # Result carries provenance columns
-        assert "imputed_driven" in result.columns
-        # By construction the strict filter means no imputed-driven hits
-        assert not result["imputed_driven"].any()
+        assert result.attrs["imputation"] is None
 
-    def test_default_tests_observed_values_without_imputing(self):
-        import inspect
+    def test_removed_wrapper_is_gone(self):
+        import alphaphos as ap
 
-        # Given the function's defaults (changed in 0.25.1)
-        default = inspect.signature(diff_exp_limma_observed_only).parameters["imputer"].default
-        # Then nothing is imputed unless an imputer is named
-        assert default is None
-
-    def test_raises_when_nothing_testable(self):
-        adata = _make_adata(
-            n_treatment=5,
-            n_control=5,
-            n_features=2,
-            obs_pattern={
-                0: ([True] * 5, [False] * 5),
-                1: ([False] * 5, [True] * 5),
-            },
-        )
-        with pytest.raises(ValueError, match="No features pass"):
-            diff_exp_limma_observed_only(
-                adata,
-                condition_column="condition",
-                comparison=("treatment", "control"),
-                min_observed_per_group=3,
-            )
+        assert not hasattr(ap, "diff_exp_limma_observed_only")
+        assert not hasattr(ap.stats, "diff_exp_limma_observed_only")
 
 
 class TestFilterByCompletenessMinValidN:

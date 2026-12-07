@@ -79,7 +79,7 @@ def _write_back(adata: ad.AnnData, layer: str | None, values: np.ndarray) -> Non
     the canonical layer is imputed we mirror into ``.X`` so consumers that
     read ``.X`` (``filter_by_completeness``, ``wilson_threshold_sensitivity``,
     scanpy) see the same values as consumers that read the layer
-    (``diff_exp_limma``, ``dimred``).  Other layers are left independent.
+    (``diff_exp``, ``dimred``).  Other layers are left independent.
     """
     if layer is None:
         adata.X = values
@@ -108,7 +108,7 @@ def record_imputation(
     existing record as it is.
 
     Any function that replaces missing values in an alphaPhos ``AnnData``
-    should call this: :func:`alphaphos.diff_exp_limma` and its siblings
+    should call this: :func:`alphaphos.diff_exp` and its siblings
     report the imputation only when they find the mask.
     """
     from alphaphos._version import __version__
@@ -188,7 +188,7 @@ def impute_knn_site_based(
     layer
         Which layer to impute. Default ``"intensity_log2"`` -- the canonical
         log2 slot produced by ``collapse_sites``, and the slot every
-        downstream step (``diff_exp_limma``, viz, QC) reads by default.
+        downstream step (``diff_exp``, viz, QC) reads by default.
         Imputing the canonical layer also updates ``adata.X`` so the
         collapse contract ``.X == layers["intensity_log2"]`` holds.  Pass
         ``None`` to target ``adata.X`` only.
@@ -283,7 +283,7 @@ def impute_hybrid(
     layer
         Which layer to impute. Default ``"intensity_log2"`` -- the canonical
         log2 slot produced by ``collapse_sites``, and the slot every
-        downstream step (``diff_exp_limma``, viz, QC) reads by default.
+        downstream step (``diff_exp``, viz, QC) reads by default.
         Imputing the canonical layer also updates ``adata.X`` so the
         collapse contract ``.X == layers["intensity_log2"]`` holds.  Pass
         ``None`` to target ``adata.X`` only.

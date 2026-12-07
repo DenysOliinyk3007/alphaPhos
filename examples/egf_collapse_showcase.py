@@ -421,7 +421,7 @@ fig.show()
 #
 # 1. Class-I filter (`mean_loc_prob ≥ 0.75`) — n=6 is below Wilson's regime
 # 2. Completeness filter (`min_valid_n=1`, `keep_strategy="any"`) — permissive
-# 3. `diff_exp_limma_observed_only(imputer=None)` — no imputation
+# 3. `on_off_detection` + `diff_exp` on the measured values — no imputation
 #
 # The readouts: number of significant hits at FDR < 0.05, top-10 hits.
 
@@ -432,10 +432,15 @@ for strat, adata in collapsed.items():
     a = ap.filter_by_completeness(a, min_valid_n=1, group_column="condition", keep_strategy="any")
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
-        limma_result, on_off = ap.diff_exp_limma_observed_only(
+        on_off = ap.on_off_detection(
             a, condition_column="condition", comparison=("EGF+", "EGF-"),
-            min_observed_per_group=3, imputer=None,
+            min_observed_per_group=3,
         )
+        result = ap.diff_exp(
+            a, condition_column="condition", contrasts=("EGF+", "EGF-"),
+            min_obs_per_group=3,
+        )
+    limma_result = result[result["p_value"].notna()]  # tested sites only
     n_sig = int((limma_result["fdr"] < 0.05).sum())
     n_on = int((on_off["call"].isin(["on_in_treatment", "on_in_control"])).sum())
     print(f"  {strat:12s}  limma-tested: {len(limma_result):>5,}  |  FDR<0.05: {n_sig:>4}  |  on/off: {n_on:>4}")
@@ -704,8 +709,8 @@ print(f"\nMean precursors-per-site (rough): "
 #
 # ```python
 # # Illustrative, not run
-# prec_de = ap.diff_exp_limma(prec_ad, condition_column="condition",
-#                              comparison=("EGF+", "EGF-"))
+# prec_de = ap.diff_exp(prec_ad, condition_column="condition",
+#                        contrasts=("EGF+", "EGF-"))
 # site_de = ap.precursor_to_site_view(prec_de, prec_ad,
 #                                       aggregation="max_abs_log2fc")
 # ```

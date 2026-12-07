@@ -4,7 +4,7 @@ Landing page for new users.  Read this first: it inventories the public
 API and walks a decision tree from raw MS output to publication-ready
 tables and figures.
 
-Version-tied to **alphaPhos 0.25.1** (December 2026); check `ap.__version__`
+Version-tied to **alphaPhos 0.25.2** (December 2026); check `ap.__version__`
 on a newer release.  Per-module deep dives live under
 [`docs/modules/`](modules/); an alpha-tester onboarding note is at
 [`docs/alpha-tester-guide.md`](alpha-tester-guide.md); the "why these
@@ -31,7 +31,7 @@ Every name below is accessible as `ap.<name>` (top level) or
 | **PSM &rarr; AnnData** | `ap.` top | `collapse_sites` (site-level), `collapse_precursors` + `precursor_to_site_view` (precursor-level) |
 | **Class-I filtering** *(new in 0.22)* | `ap.` top | `wilson_lower_bound`, `auto_wilson_threshold`, `apply_wilson_filter`, `wilson_threshold_sensitivity`; `collapse_sites(advanced={"localization_strategy": "wilson"})` bundles global-max + site-level Wilson filter in one step |
 | **Preprocessing** | `ap.` top | `filter_by_completeness`, `impute_hybrid`, `impute_knn_site_based`, `impute_pimms` *(new in 0.20)*, `batch_correct_combat`, `add_kinase_windows`, `load_fasta` |
-| **Statistics** | `ap.stats.*` | `diff_exp_limma` (2-group), `diff_exp_limma_contrasts` (multi-contrast), `diff_exp_anova` (multi-group F), `diff_exp_limma_observed_only`, `anova_hits`, `on_off_detection`, `design_matrix`, `DesignMatrix` |
+| **Statistics** | `ap.stats.*` | `diff_exp` (one contrast or several; one table or a dict of tables), `diff_exp_anova` (multi-group F), `anova_hits`, `on_off_detection`, `design_matrix`, `DesignMatrix` |
 | **Kinase scoring** | `ap.kinase.library` | `score_kinases`, `predict_kinases` (Yaffe / Johnson 2023 PSSMs via the `kinase_library` package) |
 | **KSEA -- curated networks** | `ap.enrichment.*` | `kinase_activity` (decoupler ULM/MLM on OmniPath / PTM-DB kinase-substrate edges), `fetch_omnipath_ks_network`, `load_ptm_ks_network` |
 | **KSEA -- PSSM-predicted substrates** | `ap.kinase.*` | `kinase_enrichment_from_diffexp` (Fisher per direction), `kinase_mea` (GSEA-style, full ranking), `kinase_enrichment_binary` (custom foreground/background). Sequence-based: covers sites with no database evidence; needs `add_kinase_windows` first |
@@ -124,10 +124,10 @@ for Class-I filtering, completeness, and imputer choice.
     └── ap.dimred.compare_imputation_impact  (imputation vs raw)
 
 "Which SITES differ between conditions?"
-    ├── Two groups          ─▶ ap.diff_exp_limma(condition_column, comparison=(a, b))
+    ├── Two groups          ─▶ ap.diff_exp(condition_column, contrasts=(a, b))
     ├── Multiple groups     ─▶ ap.diff_exp_anova(condition_column)
     │                            (moderated F-test; any-group-differs)
-    └── Named contrasts     ─▶ ap.diff_exp_limma_contrasts(
+    └── Named contrasts     ─▶ ap.diff_exp(
                                   condition_column, contrasts={"name": (trt, ctrl), ...})
 
 "Which KINASES are active?"
@@ -212,8 +212,8 @@ adata = ap.filter_by_completeness(adata, min_valid_frac=2/3,
 adata = ap.impute_hybrid(adata)   # or ap.impute_pimms(adata) if n >= 50 and [pimms] installed
 
 # 3. Two-group diff-exp
-result = ap.diff_exp_limma(adata, condition_column="condition",
-                            comparison=("trt", "ctrl"))
+result = ap.diff_exp(adata, condition_column="condition",
+                      contrasts=("trt", "ctrl"))
 
 # 4. Enrichment (all three flavours)
 hits = result.index[result["fdr"] < 0.05]
@@ -248,7 +248,7 @@ site_ora = ap.enrichment.ora(
 )
 
 # 4c. Per-contrast follow-up for SIGNED downstream (KSEA / preranked GSEA)
-per_contrast = ap.diff_exp_limma_contrasts(
+per_contrast = ap.diff_exp(
     adata, condition_column="disease",
     contrasts={"HCM_vs_H": ("HCM", "Healthy"),
                 "ICM_vs_H": ("ICM", "Healthy"),
@@ -357,9 +357,9 @@ Design goals also change the shape of the recipe:
 
 | goal | filter grouping | DE method |
 | --- | --- | --- |
-| `primary_de` (default) | interaction cells when possible | limma-observed-only + contrasts |
-| `marginal_de` | primary factor / each | limma-observed-only |
-| `interaction_de` | primary × secondary / each | limma_contrasts with interaction |
+| `primary_de` (default) | interaction cells when possible | `diff_exp` on observed values + `on_off_detection` + contrasts |
+| `marginal_de` | primary factor / each | `diff_exp` on observed values + `on_off_detection` |
+| `interaction_de` | primary × secondary / each | `diff_exp` with interaction contrasts |
 | `onoff_discovery` | primary / any | on_off_detection + msqrob2 |
 | `profiling` | global frac 0.7 | (no DE) |
 | `viz_only` | primary / any (permissive) | (no DE); triggers imputation |

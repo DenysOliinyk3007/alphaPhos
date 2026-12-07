@@ -64,13 +64,14 @@ class TestTwoGroups:
         assert "fewer than 4 measurements" in methods_text(result)
 
     def test_complete_matrix_does_not_claim_missing_value_handling(self):
-        pytest.importorskip("inmoose")
         adata = _adata(missing=0.0)
-        result = ap.diff_exp_limma(adata, condition_column="condition", comparison=("high", "ctrl"))
+        result = ap.diff_exp(adata, condition_column="condition", contrasts=("high", "ctrl"))
         text = methods_text(result, feature="protein")
         assert "the data matrix had no missing values" in text
         assert "not imputed" not in text
-        assert "InMoose" in text
+        # Since 0.25.2 no test runs on InMoose; the text names limma's procedure.
+        assert "InMoose" not in text
+        assert "The procedure is that of limma" in text
         assert "Differential abundance of proteins" in text
 
     def test_constant_prior_is_named(self):

@@ -9,7 +9,7 @@ PSM &rarr; site &rarr; ready-for-stats pipeline. Five steps, five functions.
 | 2. Filter | [`filter_by_completeness`](filter.md) | `AnnData` | `AnnData` (fewer features) |
 | 3. Impute | [`impute_hybrid`](imputation.md) / [`impute_knn_site_based`](imputation.md) | `AnnData` | `AnnData` (no NaN in log2 layer) |
 | 4. Batch correct (optional) | [`batch_correct_combat`](batch_correct.md) | `AnnData` | `AnnData` (batch-adjusted + pre-correction copy) |
-| 5. Differential test | [`diff_exp_limma`](../stats/index.md) | `AnnData` | per-feature `pd.DataFrame` |
+| 5. Differential test | [`diff_exp`](../stats/index.md) | `AnnData` | per-feature `pd.DataFrame` |
 
 Steps 1a and 1b are alternatives -- pick one based on the analysis question.
 See [`collapse_precursors`](collapse_precursors.md#when-to-use-precursor-level-over-site-level)
@@ -41,10 +41,10 @@ adata = ap.impute_hybrid(adata)
 # ap.batch_correct_combat(adata, batch_column="batch", covariates=["condition"])
 
 # --- 5. Differential test ---
-result = ap.diff_exp_limma(
+result = ap.diff_exp(
     adata,
     condition_column="condition",
-    comparison=("trt", "ctrl"),
+    contrasts=("trt", "ctrl"),
 )
 ```
 
@@ -75,10 +75,10 @@ FragPipe direct-read path, so downstream code doesn't care which engine produced
 **Community convention** for phospho DIA experiments: ComBat-correct only for
 **visualisation** (PCA / UMAP / clustering); run statistics on the **raw** log2 data with
 batch as a limma covariate. `batch_correct_combat` supports both paths -- it keeps the
-pre-correction values in `layers["intensity_log2_precombat"]` so `diff_exp_limma` can
+pre-correction values in `layers["intensity_log2_precombat"]` so `diff_exp` can
 still test the raw data with a batch covariate.
 
-`diff_exp_limma` has a **double-correct guard**: if the layer you're testing has already
+`diff_exp` has a **double-correct guard**: if the layer you're testing has already
 been ComBat-corrected on the same batch column you're passing as a covariate, it raises
 `ValueError`. This prevents anti-conservative p-values from subtracting batch twice.
 See [`batch_correct_combat`](batch_correct.md#double-correct-guard) for the fix.

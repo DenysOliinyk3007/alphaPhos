@@ -63,11 +63,13 @@ def checked_table(df: pd.DataFrame, columns: tuple[str, ...], what: str) -> pd.D
     ``nsmallest`` / ``nlargest``) raises.  Plotting never needs the
     provenance, so it is dropped up front.
     """
-    if isinstance(df, tuple):
+    if isinstance(df, dict):
         raise TypeError(
-            f"{what} must be a DataFrame, got a tuple -- diff_exp_limma_observed_only "
-            "returns (limma_result, on_off_table); pass the first element."
+            f"{what} must be a DataFrame, got a dict -- diff_exp with several contrasts "
+            f"returns {{name: table}}; pass one of them (keys: {list(df)[:5]})."
         )
+    if isinstance(df, tuple):
+        raise TypeError(f"{what} must be a DataFrame, got a tuple; pass the result table.")
     missing = [c for c in columns if c not in df.columns]
     if missing:
         raise KeyError(f"{what} lacks column(s) {missing}; available: {list(df.columns)}")

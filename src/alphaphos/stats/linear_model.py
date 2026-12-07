@@ -1,25 +1,24 @@
 """Per-feature linear model fit with multi-contrast + moderated t / F tests.
 
-Clean-room implementation of the limma pipeline (Smyth 2004) that
-alphaPhos needs for multi-contrast + ANOVA-style testing without the
-inmoose 3+-column-design bug.  Not a full limma port -- covers the
-subset used by :func:`alphaphos.diff_exp_anova` and
-:func:`alphaphos.diff_exp_limma_contrasts`:
+Clean-room implementation of the limma pipeline (Smyth 2004) on complete
+matrices.  Not a full limma port -- covers the subset used by
+:func:`alphaphos.diff_exp` and :func:`alphaphos.diff_exp_anova`:
 
 1. :func:`lm_fit` -- QR-based ordinary least squares per feature.
 2. :func:`contrasts_fit` -- apply a linear contrast matrix to the fit
    (converts per-coefficient estimates into per-contrast estimates).
 3. :func:`moderated_t_test` -- Smyth 2004 empirical-Bayes moderated t
-   statistic per contrast per feature.
+   statistic per contrast per feature, with limma's ``B`` (log-odds of a
+   change; :func:`log_odds_de`).
 4. :func:`moderated_f_test` -- joint moderated F across multiple
    contrasts per feature.
 
 The empirical-Bayes prior is fit once (across all features) and applied
-to all downstream contrasts, giving proper joint moderation that
-inmoose can't provide today.
+to all downstream contrasts.
 
-Validated against inmoose's limma port (``tests/unit/test_stats_moderated.py``):
-moderated t, prior df / s0^2 and F agree to ~1e-13 on 2- and 3-group designs.
+Validated against inmoose's limma port (``tests/unit/test_stats_moderated.py``,
+``docs/benchmark/inmoose_parity_egf.py``): moderated t, prior df / s0^2, ``B``
+and F agree to ~1e-9 or better on 2- and 3-group designs.
 The F **p-value** deliberately follows limma (``pf(F, rank(C), df_prior +
 df_residual)``); inmoose 0.9.1's ``classifyTestsF`` returns ``df2 = inf`` and
 so reports the chi-square limit, which is anti-conservative.
@@ -39,6 +38,7 @@ from alphaphos.stats.moderated import (
     EmpiricalBayesPrior,
     fit_f_dist,
     moderate_variance,
+    zero_rounding_residuals,
 )
 
 logger = logging.getLogger(__name__)
@@ -175,7 +175,8 @@ def lm_fit(
     fitted = q @ qty  # (n_samples, n_features)
     residuals = Y - fitted
     df_residual = n_samples - n_coef
-    sigma_sq = np.sum(residuals**2, axis=0) / df_residual
+    rss = zero_rounding_residuals(np.sum(residuals**2, axis=0), np.sum(Y**2, axis=0))
+    sigma_sq = rss / df_residual
 
     # Unscaled covariance: (X^T X)^-1 = R^-1 R^-T
     r_inv = np.linalg.solve(r, np.eye(n_coef))
@@ -278,12 +279,167 @@ def _per_feature(prior_variance: float | np.ndarray, n_features: int) -> np.ndar
     return np.broadcast_to(np.asarray(prior_variance, dtype=np.float64), (n_features,)).copy()
 
 
+# Log-odds of differential expression (Smyth 2004, section 5).
+# Prior proportion of features with a true change in a given contrast.
+PROPORTION_DE = 0.01
+# Limits on the prior standard deviation of a true log-fold-change, in data
+# units; the estimate of v0 is clipped to them (Smyth 2004, section 6.3).
+STDEV_COEF_LIM = (0.1, 4.0)
+# Above this prior df the moderated t is treated as Gaussian in the odds.
+_GAUSSIAN_PRIOR_DF = 1e6
+
+
+def _t_tail(t: np.ndarray, df: float | np.ndarray) -> np.ndarray:
+    """Upper tail ``P(T > t)`` of Student's t; the normal tail for infinite df."""
+    df_arr = np.broadcast_to(np.asarray(df, dtype=np.float64), np.shape(t))
+    out = np.empty(np.shape(t), dtype=np.float64)
+    gauss = ~np.isfinite(df_arr)
+    out[gauss] = stats.norm.sf(t[gauss])
+    out[~gauss] = stats.t.sf(t[~gauss], df_arr[~gauss])
+    return out
+
+
+def _t_quantile(tail: np.ndarray, df: float) -> np.ndarray:
+    """Inverse of :func:`_t_tail` at a single df."""
+    return stats.norm.isf(tail) if not np.isfinite(df) else stats.t.isf(tail, df)
+
+
+def estimate_coefficient_prior_variance(
+    t: np.ndarray,
+    unscaled_variance: np.ndarray,
+    df_total: np.ndarray,
+    *,
+    proportion: float = PROPORTION_DE,
+    limits: tuple[float, float] | None = None,
+) -> float:
+    """Unscaled prior variance ``v0`` of the true contrasts (Smyth 2004, section 6.3).
+
+    Under the model a fraction ``proportion`` of features has a true contrast
+    drawn from ``N(0, v0 * sigma_g^2)``; for those the moderated t follows
+    ``sqrt(1 + v0 / v_g)`` times a t on ``df_total`` degrees of freedom.  The
+    estimator looks at the ``ceil(proportion / 2 * G)`` largest ``|t|``: the
+    ``r``-th of them should sit at the tail probability ``(r - 1/2) / G`` of the
+    two-component mixture.  Removing the null component's share of that tail
+    gives the tail probability under the alternative, its t quantile ``q_r``,
+    and ``v0 = v_r * ((|t_r| / q_r)^2 - 1)``.  The estimates are clipped to
+    ``limits`` and averaged.
+
+    Features with fewer total df than the largest are first put on that df by
+    matching tail probabilities.
+
+    Parameters
+    ----------
+    t, unscaled_variance, df_total : ndarray, shape (n_features,)
+        Moderated t, unscaled variance ``v_g`` of the contrast, and the
+        moderated df.  Features with a non-finite t are left out.
+    proportion : float
+        Prior proportion of features with a true change.
+    limits : (float, float), optional
+        Bounds on each ``v0`` estimate before averaging.
+
+    Returns
+    -------
+    float
+        ``v0``, or ``NaN`` when there are too few features.
+    """
+    t = np.asarray(t, dtype=np.float64)
+    keep = np.isfinite(t)
+    abs_t = np.abs(t[keep])
+    v = np.broadcast_to(np.asarray(unscaled_variance, dtype=np.float64), t.shape)[keep]
+    d = np.broadcast_to(np.asarray(df_total, dtype=np.float64), t.shape)[keep].copy()
+    n = abs_t.size
+    n_top = int(np.ceil(proportion / 2.0 * n))
+    if n_top < 1:
+        return float("nan")
+    p = max(n_top / n, proportion)
+
+    d_max = float(np.max(d))
+    lower = d < d_max
+    if lower.any():
+        abs_t = abs_t.copy()
+        abs_t[lower] = _t_quantile(_t_tail(abs_t[lower], d[lower]), d_max)
+
+    top = np.argsort(-abs_t, kind="stable")[:n_top]
+    t_top = abs_t[top]
+    v_top = v[top]
+    rank = np.arange(1, n_top + 1, dtype=np.float64)
+    p_null = 2.0 * _t_tail(t_top, d_max)
+    p_alt = ((rank - 0.5) / n - (1.0 - p) * p_null) / p
+
+    v0 = np.zeros(n_top, dtype=np.float64)
+    beyond = p_alt > p_null
+    if beyond.any():
+        q = _t_quantile(p_alt[beyond] / 2.0, d_max)
+        v0[beyond] = v_top[beyond] * ((t_top[beyond] / q) ** 2 - 1.0)
+    if limits is not None:
+        v0 = np.clip(v0, limits[0], limits[1])
+    return float(np.mean(v0))
+
+
+def log_odds_de(
+    t: np.ndarray,
+    unscaled_variance: float | np.ndarray,
+    prior_coefficient_variance: float,
+    df_total: np.ndarray,
+    *,
+    prior_df: float,
+    proportion: float = PROPORTION_DE,
+) -> np.ndarray:
+    """limma's ``B``: log posterior odds that the contrast is non-zero (Smyth 2004, eq. 9).
+
+    With ``r = (v_g + v0) / v_g`` and ``d = df_total``, the odds are::
+
+        O = p / (1 - p) * r^(-1/2) * ((t^2 + d) / (t^2 / r + d))^((1 + d) / 2)
+
+    For a very large prior df the moderated t is Gaussian and the last
+    factor becomes ``exp(t^2 (1 - 1/r) / 2)``.
+    """
+    t = np.asarray(t, dtype=np.float64)
+    v = np.asarray(unscaled_variance, dtype=np.float64)
+    r = (v + prior_coefficient_variance) / v
+    t2 = t**2
+    if not np.isfinite(prior_df) or prior_df > _GAUSSIAN_PRIOR_DF:
+        kernel = t2 * (1.0 - 1.0 / r) / 2.0
+    else:
+        d = np.asarray(df_total, dtype=np.float64)
+        kernel = (1.0 + d) / 2.0 * np.log((t2 + d) / (t2 / r + d))
+    return np.log(proportion / (1.0 - proportion)) - np.log(r) / 2.0 + kernel
+
+
+def _b_statistic(
+    t: np.ndarray,
+    unscaled: float,
+    df_mod: np.ndarray,
+    prior: EmpiricalBayesPrior,
+    proportion: float,
+) -> np.ndarray:
+    """``B`` for one contrast, with ``v0`` estimated from that contrast's statistics."""
+    n = t.size
+    unscaled_arr = np.full(n, unscaled)
+    s0_sq = np.asarray(prior.prior_variance, dtype=np.float64)
+    median_s0_sq = float(np.nanmedian(s0_sq))
+    limits = (
+        STDEV_COEF_LIM[0] ** 2 / median_s0_sq,
+        STDEV_COEF_LIM[1] ** 2 / median_s0_sq,
+    )
+    v0 = estimate_coefficient_prior_variance(
+        t, unscaled_arr, df_mod, proportion=proportion, limits=limits
+    )
+    if not np.isfinite(v0):
+        logger.warning(
+            "Too few features to estimate the prior of the log-fold-change; B uses 1/s0^2"
+        )
+        v0 = 1.0 / median_s0_sq
+    return log_odds_de(t, unscaled_arr, v0, df_mod, prior_df=prior.prior_df, proportion=proportion)
+
+
 def moderated_t_test(
     contrast_fit: ContrastFit,
     *,
     var_names: Sequence[str] | None = None,
     prior: EmpiricalBayesPrior | None = None,
     trend: bool = False,
+    proportion: float = PROPORTION_DE,
 ) -> dict[str, pd.DataFrame]:
     """Per-contrast moderated t-test using empirical-Bayes shrinkage.
 
@@ -297,6 +453,9 @@ def moderated_t_test(
         :func:`fit_prior` (constant, or trended when ``trend=True``).
     trend : bool
         Only used when ``prior`` is None; see :func:`fit_prior`.
+    proportion : float
+        Prior proportion of features with a true change, for ``B``.
+        Default 0.01, as in limma.
 
     Returns
     -------
@@ -309,7 +468,7 @@ def moderated_t_test(
             t_stat       -- moderated t
             p_value      -- two-sided p from the moderated t
             fdr          -- BH-adjusted p across features
-            ave_expr     -- (attached as .attrs; caller can join if wanted)
+            B            -- log-odds that the contrast is non-zero (limma's B)
             df_moderated -- moderated degrees of freedom
             prior_variance -- the feature's EB prior variance s0^2 (constant
                               unless the prior follows a trend)
@@ -354,6 +513,8 @@ def moderated_t_test(
         if f_ok.any():
             fdr[f_ok] = false_discovery_control(p[f_ok], method="bh")
 
+        b = _b_statistic(t, unscaled, df_mod, prior, proportion)
+
         df = pd.DataFrame(
             {
                 "estimate": estimate,
@@ -361,6 +522,7 @@ def moderated_t_test(
                 "t_stat": t,
                 "p_value": p,
                 "fdr": fdr,
+                "B": b,
                 "df_moderated": df_mod,
                 "prior_variance": prior_variance,
             },

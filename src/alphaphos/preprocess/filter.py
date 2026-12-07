@@ -55,7 +55,7 @@ def filter_by_completeness(
     (absolute count).  ``min_valid_n`` is often clearer for small-n
     designs (e.g. "keep a site only if observed in at least 3 samples
     of each group"), and matches the completeness-first workflow used
-    by :func:`alphaphos.stats.diff_exp_limma_observed_only`.
+    with :func:`alphaphos.on_off_detection`.
 
     Parameters
     ----------

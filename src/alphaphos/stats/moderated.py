@@ -94,6 +94,27 @@ class EmpiricalBayesPrior:
     method: str = "moments"
 
 
+#: A residual sum of squares at or below this fraction of the feature's own
+#: sum of squares is rounding noise: a constant feature at log2 intensity 20
+#: leaves residuals of order ``eps * 20``, not exactly 0.
+ROUNDING_RSS_RATIO = (100.0 * np.finfo(np.float64).eps) ** 2
+
+
+def zero_rounding_residuals(rss: np.ndarray, sum_of_squares: np.ndarray) -> np.ndarray:
+    """Set residual sums of squares that are rounding noise to exactly 0.
+
+    ``rss`` and ``sum_of_squares`` (of the observed values, per feature) have
+    the same shape.  The test is relative to each feature's own magnitude, so
+    it does not depend on the other features.  Without it, a majority of
+    constant features sets limma's prior scale to rounding noise (~1e-30) and
+    a constant feature then tests as p ~ 1e-13.
+    """
+    rss = np.asarray(rss, dtype=np.float64)
+    with np.errstate(invalid="ignore"):
+        noise = rss <= ROUNDING_RSS_RATIO * np.asarray(sum_of_squares, dtype=np.float64)
+    return np.where(noise, 0.0, rss)
+
+
 def fit_f_dist(
     variances: np.ndarray,
     *,
@@ -144,7 +165,9 @@ def fit_f_dist(
     * Non-finite / negative variances are dropped from the moment fit; when a
       covariate is given their prior scale is still predicted from the trend.
       Exact zeros are offset to ``1e-5 * median`` (with a warning) rather than
-      dropped.
+      dropped.  The model fits set rounding-level residuals to exact zeros
+      first (:func:`zero_rounding_residuals`); this function takes the values
+      as given.
     * If the moment estimator returns ``evar <= 0`` (no room for shrinkage)
       the prior is degenerate: ``df0 = inf`` and ``s0^2 = mean(variances)``
       (the pooled MLE; constant prior) or ``exp(fitted trend)`` (covariate).
@@ -220,12 +243,9 @@ def fit_f_dist(
             )
 
     # Zero variances: offset away from zero instead of dropping (limma).
-    # A constant feature rarely has a residual variance of exactly 0: rounding
-    # leaves ~1e-30.  Such values are zero for every purpose here; left as
-    # they are, a majority of them sets the prior scale to rounding noise and
-    # a constant feature then tests as p ~ 1e-13.
+    # Rounding-level variances of constant features are already exact zeros:
+    # lm_fit and the observed-value fit apply zero_rounding_residuals.
     v = np.maximum(v, 0.0)
-    v = np.where(v <= 1e-20 * float(v.max()), 0.0, v)
     m = float(np.median(v))
     if m == 0.0:
         logger.warning(
@@ -247,6 +267,13 @@ def fit_f_dist(
         basis = _natural_spline_basis(cov[ok], knots)
         # The trend is predicted for every feature, also the excluded ones.
         basis_all = _natural_spline_basis(cov, knots)
+        # Unit-norm columns, with the norms of the fitted features: the same
+        # space, but least squares no longer loses a direction when the
+        # covariate has a few extreme values.
+        col_norm = np.linalg.norm(basis, axis=0)
+        col_norm = np.where(col_norm > 0.0, col_norm, 1.0)
+        basis = basis / col_norm
+        basis_all = basis_all / col_norm
 
     e_mean_all: float | np.ndarray
     if method == "ml":
@@ -323,11 +350,10 @@ def moderate_variance(
     -------
     (moderated_variances, moderated_df) : tuple of ndarray
         Both shape ``(n_features,)``.  ``moderated_df`` is ``df0 + df_g``
-        unless ``df0`` is infinite, in which case it is ``inf`` (Gaussian
-        moderated statistic, no Student t correction needed).  With
-        per-feature ``df_g`` it is capped at the pooled residual df
-        ``sum(df_g)``, as in limma -- also for an infinite ``df0``, where the
-        cap is then the moderated df of every feature.
+        capped at the pooled residual df ``sum(df_g)`` over the features with
+        a finite variance, as in limma -- also for an infinite ``df0``, where
+        the cap is then the moderated df of every feature.  (With thousands of
+        features the cap only matters for an infinite or enormous ``df0``.)
     """
     variances = np.asarray(variances, dtype=np.float64)
     df0 = float(prior.prior_df)
@@ -349,22 +375,21 @@ def moderate_variance(
         df_res = df_arr
         per_feature_df = True
 
+    # limma: never more df than the data set holds in total.
+    informative_all = np.isfinite(variances) & np.isfinite(df_res) & (df_res > 0)
+    pooled = float(df_res[informative_all].sum())
+    df_cap = pooled if pooled > 0 else float("inf")
+
     if not np.isfinite(df0):
-        # Degenerate prior -> all features shrink to s0^2, df is Gaussian.
+        # Degenerate prior -> all features shrink to s0^2.
         moderated = np.broadcast_to(s0_sq, variances.shape).astype(np.float64).copy()
-        df_cap = float("inf")
-        if per_feature_df:
-            # limma: never more df than the data set holds in total.
-            informative = np.isfinite(variances) & np.isfinite(df_res) & (df_res > 0)
-            pooled = float(df_res[informative].sum())
-            df_cap = pooled if pooled > 0 else float("inf")
         df_mod = np.full_like(variances, df_cap, dtype=np.float64)
         return moderated, df_mod
 
     if not per_feature_df:
         # Standard limma moderation with a shared residual df.
         moderated = (df0 * s0_sq + df_res * variances) / (df0 + df_res)
-        df_mod = np.full_like(variances, df0 + float(df_arr), dtype=np.float64)
+        df_mod = np.full_like(variances, min(df0 + float(df_arr), df_cap), dtype=np.float64)
         return moderated, df_mod
 
     # Per-feature df: a feature without residual df takes the prior alone.
@@ -510,10 +535,19 @@ def _natural_spline_basis(x: np.ndarray, knots: np.ndarray) -> np.ndarray:
     ``ns(x, knots, intercept=TRUE)``, so least-squares fitted values are
     identical; only the coefficients differ.  With ``K = 2`` (no interior
     knots) this is the linear basis.
+
+    ``x`` and the knots are first mapped onto ``[0, 1]`` by the boundary
+    knots.  An affine change of variable leaves the spline space unchanged;
+    without it the cubic terms reach ``range(x)**3`` and the basis is
+    ill-conditioned when the covariate has extreme values.
     """
     x = np.asarray(x, dtype=np.float64)
     knots = np.asarray(knots, dtype=np.float64)
     K = knots.size
+    width = float(knots[-1] - knots[0])
+    if width > 0.0:
+        x = (x - knots[0]) / width
+        knots = (knots - knots[0]) / width
     cols = [np.ones_like(x), x]
     if K > 2:
         xi_K = knots[-1]

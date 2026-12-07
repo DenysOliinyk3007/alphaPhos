@@ -107,8 +107,8 @@ adata = ap.read_fragpipe_sites(
 adata = ap.filter_by_completeness(adata, min_valid_frac=2/3,
                                   group_column="condition", keep_strategy="each")
 adata = ap.impute_hybrid(adata)
-result = ap.diff_exp_limma(adata, condition_column="condition",
-                           comparison=("trt", "ctrl"))
+result = ap.diff_exp(adata, condition_column="condition",
+                     contrasts=("trt", "ctrl"))
 ```
 
 ## Design goals

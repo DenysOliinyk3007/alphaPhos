@@ -2,7 +2,7 @@
 
 Downstream enrichment for phosphoproteomics differential-expression results.
 
-Given a per-site limma output (a `pd.DataFrame` from `ap.diff_exp_limma` indexed by
+Given a per-site limma output (a `pd.DataFrame` from `ap.diff_exp` indexed by
 `Protein|Gene|Site|Mult` keys), this module answers three complementary biological questions:
 
 | Question | Submodule | Function |

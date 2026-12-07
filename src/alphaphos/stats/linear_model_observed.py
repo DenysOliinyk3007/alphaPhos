@@ -58,7 +58,12 @@ import numpy as np
 import pandas as pd
 from scipy import stats
 
-from alphaphos.stats.moderated import EmpiricalBayesPrior, fit_f_dist, moderate_variance
+from alphaphos.stats.moderated import (
+    EmpiricalBayesPrior,
+    fit_f_dist,
+    moderate_variance,
+    zero_rounding_residuals,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -432,7 +437,7 @@ def fit_contrasts_observed(
         mom = _moments(Y0, W, basis)
         sol = _solve(mom, rho)
 
-        quad = _explicit_quad(Y0, W, basis, sol)
+        quad = zero_rounding_residuals(_explicit_quad(Y0, W, basis, sol), np.sum(Y0**2, axis=0))
         df = mom.n_obs - sol.rank
         with np.errstate(divide="ignore", invalid="ignore"):
             sigma_sq[sl] = np.where(df > 0, quad / np.where(df > 0, df, 1.0), np.nan)

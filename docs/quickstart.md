@@ -33,16 +33,16 @@ Currently alpha; the quickstart uses a bundled test fixture (EGF Spectronaut TSV
 git clone https://github.com/DenysOliinyk3007/alphaPhos.git
 cd alphaPhos
 
-pip install -e ".[stats]"    # base + differential-expression deps (inmoose + patsy)
+pip install -e .    # base, including differential expression
 ```
 
-The `-e` (editable) install lets you edit alphaPhos source and see changes immediately; harmless for pure users. The `[stats]` extra is needed for `diff_exp_limma` and everything that calls it (including this quickstart).
+The `-e` (editable) install lets you edit alphaPhos source and see changes immediately; harmless for pure users. The differential tests (`diff_exp` and everything that calls it, including this quickstart) need no extra; the `[stats]` extra (inmoose + patsy) is needed only for ComBat batch correction.
 
 To verify:
 
 ```python
 import alphaphos as ap
-print(ap.__version__)   # should print '0.25.1' or newer
+print(ap.__version__)   # should print '0.25.2' or newer
 ```
 
 **Optional extras** (skip for the quickstart; needed for deep-learning imputation, kinase enrichment, UMAP, and the QC dashboard):
@@ -128,7 +128,7 @@ At larger cohorts (n≥100), the Wilson lower-bound filter is preferred — see 
 
 ## 5. Completeness filter (~10 seconds)
 
-Drop sites that were never detected in either condition, but *keep* sites detected in only one condition — those become detection-only hits in the on/off table. `diff_exp_limma_observed_only` (step 6) will further split the retained sites into "limma-tested" (observed in both groups) and "on/off" (present in only one).
+Drop sites that were never detected in either condition, but *keep* sites detected in only one condition — those become detection-only hits in the on/off table. Step 6 will further split the retained sites into "limma-tested" (observed in both groups, `diff_exp`) and "on/off" (present in only one, `on_off_detection`).
 
 ```python
 adata = ap.filter_by_completeness(
@@ -149,13 +149,19 @@ Larger cohorts typically go stricter (e.g. `min_valid_n=5, keep_strategy="each"`
 **This is the default alphaPhos DE path: no imputation, observed values only.** Features where both conditions have enough observations are limma-tested; features present in only one condition are moved to the on/off table.
 
 ```python
-limma_result, on_off_table = ap.diff_exp_limma_observed_only(
+on_off_table = ap.on_off_detection(
     adata,
     condition_column="condition",
     comparison=("EGF+", "EGF-"),      # (treatment, control)
-    min_observed_per_group=3,          # matches the completeness filter above
-    imputer=None,                      # NO imputation on the surviving matrix
+    min_observed_per_group=3,          # a group needs 3 observations to count as "seen"
 )
+result = ap.diff_exp(                  # NO imputation: tests the measured values
+    adata,
+    condition_column="condition",
+    contrasts=("EGF+", "EGF-"),
+    min_obs_per_group=3,               # fewer values in a group -> not tested (NaN p-value)
+)
+limma_result = result[result["p_value"].notna()]   # the tested sites
 print("limma-tested features:", len(limma_result))
 print("on/off (detection-only) hits:", len(on_off_table))
 ```
@@ -238,13 +244,19 @@ adata = ap.filter_by_completeness(
 # 6. Differential expression on observed values (NO imputation)
 #    → limma-tests only sites with ≥3 obs in BOTH groups
 #    → moves the rest to the on/off table as detection-only hits
-limma_result, on_off_table = ap.diff_exp_limma_observed_only(
+on_off_table = ap.on_off_detection(
     adata,
     condition_column="condition",
     comparison=("EGF+", "EGF-"),
     min_observed_per_group=3,
-    imputer=None,
 )
+result = ap.diff_exp(
+    adata,
+    condition_column="condition",
+    contrasts=("EGF+", "EGF-"),
+    min_obs_per_group=3,
+)
+limma_result = result[result["p_value"].notna()]
 
 # 7. Inspect
 print("Top 10 by FDR:")

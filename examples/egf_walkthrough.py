@@ -29,7 +29,7 @@
 # 7. FASTA-based kinase-window annotation (`ap.add_kinase_windows`)
 # 8. Optional: ComBat batch correction (`ap.batch_correct_combat`, uses a
 #    fake batch structure here since the real dataset is single-batch)
-# 9. Differential expression via limma (`ap.diff_exp_limma`)
+# 9. Differential expression via limma (`ap.diff_exp`)
 # 10. Volcano plot (matplotlib — alphaPhos has no viz module yet)
 # 11. Kinase-motif PWM scoring (`alphaphos.kinase.library`, requires
 #     `kinase_library`)
@@ -38,7 +38,7 @@
 #
 # **Prerequisites:**
 #
-# * `pip install -e ".[stats]"` for limma + ComBat.
+# * `pip install -e ".[stats]"` for ComBat (the limma test needs no extra).
 # * `bokeh`, `kinase_library`, `decoupler`, `omnipath` for the optional
 #   sections. Each optional section is guarded with `try/except`; the rest
 #   of the notebook works without them.
@@ -226,7 +226,7 @@ print(f"Pre-correction layer kept at: layers['intensity_log2_precombat']")
 # %% [markdown]
 # ## 9 — Differential expression: limma
 #
-# `diff_exp_limma` runs a two-group moderated t-test via `inmoose.limma`.
+# `diff_exp` runs a two-group moderated t-test (limma's empirical-Bayes model).
 # We follow the community convention:
 #
 # - **Statistically preferred (Path A):** test the **pre-correction
@@ -239,10 +239,10 @@ print(f"Pre-correction layer kept at: layers['intensity_log2_precombat']")
 # batch covariate).
 
 # %%
-result = ap.diff_exp_limma(
+result = ap.diff_exp(
     adata,
     condition_column="condition",
-    comparison=("EGF", "ctrl"),
+    contrasts=("EGF", "ctrl"),
     covariates=["batch"],
     layer="intensity_log2_precombat",
 )
@@ -344,7 +344,7 @@ try:
     from alphaphos.enrichment import kinase_activity
 
     ksea_result = kinase_activity(
-        result,  # from ap.diff_exp_limma; index is Protein|Gene|Site|Mult
+        result,  # from ap.diff_exp; index is Protein|Gene|Site|Mult
         stat_col="log2fc",
         network="omnipath",
         method="ulm",

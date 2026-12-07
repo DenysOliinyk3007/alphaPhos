@@ -74,7 +74,7 @@ def pathway_enrichment(
     Parameters
     ----------
     diff_exp_result
-        DataFrame from :func:`alphaphos.diff_exp_limma` (or
+        DataFrame from :func:`alphaphos.diff_exp` (or
         :func:`diff_exp_anova` for direction-agnostic ORA), indexed by
         alphaPhos ``Protein|Gene|Site|Mult`` keys.  Must carry the
         ``fdr`` column (or the column named by ``fdr_col``).  Signed

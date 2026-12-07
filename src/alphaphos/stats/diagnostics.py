@@ -247,7 +247,7 @@ def calibration_check(
     """Re-run a two-level comparison on permuted labels: does the analysis invent hits?
 
     The samples of the two compared levels are relabelled at random and
-    tested exactly as :func:`alphaphos.diff_exp_limma_contrasts` would test
+    tested exactly as :func:`alphaphos.diff_exp` would test
     them (same covariates, block, missing-value options).  The labels move
     between *independent experimental units*, named by ``unit_column``:
 
@@ -279,7 +279,7 @@ def calibration_check(
     ----------
     adata, condition_column, covariates, block_column, block_model, layer, advanced,
     missing, min_obs_per_group
-        As in :func:`alphaphos.diff_exp_limma_contrasts`.
+        As in :func:`alphaphos.diff_exp`.
     comparison : (treatment, control)
     unit_column : str, optional
         ``obs`` column of the independent experimental units (patient,
@@ -303,7 +303,7 @@ def calibration_check(
         and ``summary`` (mean fraction of p < 0.05, share of relabelings with
         any FDR hit, median and maximum number of FDR hits).
     """
-    from alphaphos.stats.diff_exp import diff_exp_limma_contrasts
+    from alphaphos.stats.diff_exp import diff_exp
 
     treatment, control = str(comparison[0]), str(comparison[1])
     if treatment == control:
@@ -343,7 +343,7 @@ def calibration_check(
 
     def run(flags: np.ndarray) -> dict:
         sub.obs[column] = np.where(flags, "treatment", "control")
-        table = diff_exp_limma_contrasts(
+        table = diff_exp(
             sub,
             condition_column=column,
             contrasts={"contrast": ("treatment", "control")},

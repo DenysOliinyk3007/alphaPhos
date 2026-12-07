@@ -4,7 +4,7 @@ Kinase-activity inference from site-level differential results.
 
 | Function | Input | What you get |
 | --- | --- | --- |
-| [`kinase_activity`](#kinase_activity) | one result table of `ap.diff_exp_limma*` | a score per kinase and its nominal p-value. Fast; **read the scores as a ranking** (see [How far to trust the p-values](#how-far-to-trust-the-p-values)). |
+| [`kinase_activity`](#kinase_activity) | one result table of `ap.diff_exp` | a score per kinase and its nominal p-value. Fast; **read the scores as a ranking** (see [How far to trust the p-values](#how-far-to-trust-the-p-values)). |
 | [`kinase_activity_calibrated`](#kinase_activity_calibrated) | the `AnnData` and the comparison | the same score with a p-value that holds: the null spread of every kinase score is measured on your data. |
 
 Both score a kinase by how consistently its substrate sites move in a contrast. Positive
@@ -93,8 +93,8 @@ ap.enrichment.kinase_activity(
 
 ### Input
 
-A `diff_exp_result` DataFrame (from `ap.diff_exp_limma` or one table of
-`ap.diff_exp_limma_contrasts`) indexed by alphaPhos site keys `Protein|Gene|Site|Mult`. Site
+A `diff_exp_result` DataFrame (from `ap.diff_exp`, or one table of its dict output for
+several contrasts) indexed by alphaPhos site keys `Protein|Gene|Site|Mult`. Site
 keys are auto-canonicalised to OmniPath's `Protein_AApos` format. If several keys map to one
 site (multiplicity variants), the one with the largest `|statistic|` is kept.
 
@@ -162,7 +162,7 @@ A `pd.DataFrame`, one row per kinase, sorted by `fdr` ascending:
 ```python
 import alphaphos as ap
 
-result = ap.diff_exp_limma(adata, condition_column="condition", comparison=("EGF", "ctrl"))
+result = ap.diff_exp(adata, condition_column="condition", contrasts=("EGF", "ctrl"))
 
 # ULM on OmniPath (default): a ranking of kinases
 ksea = ap.enrichment.kinase_activity(result, stat_col="t_stat")
@@ -205,7 +205,7 @@ a result table, because it measures how much every kinase score varies when noth
 between the groups:
 
 1. run the differential test of `comparison` (the arguments are those of
-   [`diff_exp_limma_contrasts`](../stats/index.md#diff_exp_limma_contrasts)) and score the
+   [`diff_exp`](../stats/index.md#diff_exp)) and score the
    kinases -- `score` is identical to `kinase_activity` on that test;
 2. take the residuals of the model: the data without the group and covariate effects, with
    the noise of every sample and its correlation between sites intact;

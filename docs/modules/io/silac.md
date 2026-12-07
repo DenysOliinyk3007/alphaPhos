@@ -116,10 +116,10 @@ genuinely is per channel.
 Treat the result as intensities and get the within-run pairing from the design:
 
 ```python
-res = ap.diff_exp_limma(
+res = ap.diff_exp(
     adata,
     condition_column="channel",
-    comparison=("heavy", "light"),
+    contrasts=("heavy", "light"),
     covariates=["run"],          # the within-run pairing
 )
 ```

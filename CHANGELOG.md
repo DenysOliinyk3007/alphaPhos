@@ -8,7 +8,118 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 While in `0.x`, breaking API changes may appear in any MINOR bump (`0.1 → 0.2`).
 `1.0.0` will mark the first stable public API.
 
-## [Unreleased]
+## [0.25.2] - 2026-12-07
+
+One function for the differential test, on alphaPhos's own engine only.
+This release changes the API and some results: read the upgrade notes.
+
+### Upgrade notes -- changes that alter results or break existing code
+
+- **`ap.diff_exp` replaces `diff_exp_limma` and `diff_exp_limma_contrasts`.**
+  `contrasts=("EGF", "ctrl")` returns one table; a list of pairs or a dict
+  `{name: (treatment, control)}` returns `{name: table}`.  By default
+  (`joint=True`) all samples and all levels enter one model, so with more than
+  two levels a two-group contrast now uses the residual variance of every
+  level: same `log2fc`, more residual df, different t / p.  `joint=False` fits
+  each contrast on its own two groups, as `diff_exp_limma` did.
+- **The old names are deprecated** and removed in 0.27.  They warn
+  (`DeprecationWarning`) and call `diff_exp`: `diff_exp_limma(comparison=...)`
+  is `diff_exp(contrasts=..., joint=False)`, so it gives the same statistics as
+  before; `diff_exp_limma_contrasts` always returns a dict.
+- **`diff_exp_limma_observed_only` is removed.**  Without imputation it was
+  `on_off_detection` + the two-group test on the measured values; use
+  `ap.on_off_detection(...)` and `ap.diff_exp(..., min_obs_per_group=3)` (sites
+  the test cannot use come back with `NaN` statistics).  The imputing variant is
+  gone; its steps can still be run one by one.
+- **`se` of a two-group test on a complete matrix is now the standard error.**
+  Up to 0.25.1 that column held inmoose's `lfcSE`, which is limma's unscaled
+  standard deviation `sqrt(1/n_treatment + 1/n_control)` -- one constant for
+  every site.  It is now `log2fc / t_stat`, as on every other path.  Nothing in
+  alphaPhos read the old value.
+- **Tables gain columns**: every complete-matrix table has `log2fc, se, t_stat,
+  p_value, fdr, B, ave_expr, df_moderated, prior_variance`.  `B` is new on
+  multi-contrast tables; `df_moderated` / `prior_variance` are new on
+  two-group tables.
+- **An infinite prior df no longer fails.**  When the residual variances vary
+  no more than sampling explains (the EGF HeLa two-group design does), inmoose's
+  `eBayes` raised and so did `diff_exp_limma`; the test now runs, every site on
+  the prior variance.  As in limma, the moderated df is capped at the pooled
+  residual df, here and wherever the prior df is huge: p-values come from a t
+  on that df instead of the normal (with 12,000 sites x 4 df: 0.01 % larger at
+  t = 2, 2 % larger at t = 8).
+- **`advanced={"winsor_tail_p": ...}`** is ignored with a `DeprecationWarning`
+  (it only reached inmoose's robust prior, which never ran).
+  `DEFAULT_STATS_SETTINGS` is `{"trend": True, "robust": False}`.
+- **`ap.stats` exports less**: `ObservedContrastFit`, `consensus_correlation`,
+  `fit_contrasts_observed`, `moderated_t_test_observed` and
+  `moderated_f_test_observed` are imported from
+  `alphaphos.stats.linear_model_observed`.
+- **`diff_exp_protein_adjusted`** accepts one `(treatment, control)` tuple and
+  then returns one table, like `diff_exp`.
+
+### Changed
+
+- **No inmoose in the differential tests.**  The two-group test on a complete
+  matrix ran on inmoose's limma port; every path now runs on the clean-room
+  stack (`alphaphos.stats.linear_model`, `linear_model_observed`), and the
+  design is built by `design_matrix` instead of patsy.  The `[stats]` extra
+  (inmoose, patsy) is needed for `batch_correct_combat` only.
+- **`B` (log-odds of a change) on the clean-room stack**, written from Smyth
+  2004 (eq. 9 and the estimator of the prior variance of the contrasts in
+  section 6): `alphaphos.stats.linear_model.log_odds_de` and
+  `estimate_coefficient_prior_variance`.  Complete matrices only, as before.
+- `methods_text` no longer cites InMoose for new tables (older tables that
+  record `engine="inmoose"` still get the sentence).
+- `ap.recommend_pipeline` snippets use `diff_exp` and `on_off_detection`.
+- The plotting helpers reject a dict of tables with a message naming the keys.
+
+### Fixed -- variance prior on degenerate data (found by the edge-case comparison)
+
+- **Rounding-level variances are recognised per feature.**  A constant feature
+  leaves a residual variance of ~1e-30, not 0.  Up to now `fit_f_dist` set every
+  variance below `1e-20 x` the largest one to 0, so a few huge variances (a span
+  over 20 orders of magnitude) turned ordinary variances into zeros and shrank
+  the prior.  The model fits now set a residual sum of squares to 0 when it is
+  at most `(100 eps)^2` of the feature's own sum of squares
+  (`alphaphos.stats.moderated.zero_rounding_residuals`); `fit_f_dist` takes the
+  values as given, like limma.  On ordinary data nothing changes.
+- **The intensity trend of the prior is numerically stable.**  The spline basis
+  of limma-trend (truncated-power form) was ill-conditioned when the average
+  intensity had a few extreme values, and least squares lost one direction of
+  the spline.  The covariate is now mapped onto [0, 1] by the boundary knots
+  and the columns scaled to unit norm, which spans the same space.  The prior
+  no longer depends on the units of the covariate; on ordinary data the change
+  is at the 1e-15 level.
+
+### Validation
+
+- `docs/benchmark/inmoose_parity_egf.py` (new): the EGF HeLa series, sites
+  measured in all samples and the whole imputed matrix; two groups, two groups
+  + batch, a 4-level factor with two contrasts on one fit; trended and constant
+  prior.  Against inmoose's `lmFit -> contrasts_fit -> eBayes -> topTable`, the
+  largest relative difference over 12 fits was 0 for `log2fc` / `ave_expr`,
+  2e-13 for `se` / `t_stat`, 9e-13 for `p_value`, 5e-13 for `fdr`, 6e-10 for
+  `B`, with identical FDR < 5 % hit lists.  On the 4 two-group fits inmoose's
+  `eBayes` fails (infinite prior df); the prior agrees with its `squeezeVar` to
+  6e-15.
+- Edge cases on synthetic data, both priors (36 cases, 72 fits): n = 2 per
+  group, a singleton group, 2 vs 12, 1 to 10 features, 10 % / 60 % constant
+  features, zero within-group variance, a null, an infinite prior df, prior df
+  1 and 0.3, t ~ 1e3, data x 1e-6, a flat or bimodal intensity, 400 duplicated
+  features, 50,000 features, 4 groups with 3 contrasts, covariates (batch,
+  continuous, confounded, df = 3), and missing values.  Wherever inmoose runs
+  and the data are complete, the largest relative difference is 3e-9 for
+  p-values and 4e-8 for `B`, with identical hit lists.  Differences by design:
+  rounding-level variances of constant features (a majority of them sets
+  limma's prior scale to rounding noise), and with missing values the
+  likelihood prior when residual df differ (with the moment prior forced, the
+  missing-value path agrees with inmoose to 2e-11).  inmoose fails on 2-5
+  features, an infinite prior df, a group with no value for a site, and NaN
+  intensities with the trend; its `topTable` misorders rows that hold NaN.
+- `tests/unit/test_stats_moderated.py` compares `diff_exp` with inmoose called
+  directly (t, p, FDR, `B`, `se`) on 2- and 3-group designs, both priors; it is
+  skipped when inmoose is not installed.  The other differential-test tests no
+  longer need inmoose.
 
 ## [0.25.1] - 2026-12-07
 

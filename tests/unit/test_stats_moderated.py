@@ -4,12 +4,14 @@ Focus areas:
 * Numerical correctness of ``_trigamma_inverse`` round-trip.
 * ``fit_f_dist`` recovers the true prior on synthetic scaled-F data.
 * ``lm_fit`` matches ``numpy.linalg.lstsq`` to machine precision.
-* Moderated t on a 2-group design matches ``diff_exp_limma`` (inmoose)
-  bit-for-bit.
+* :func:`alphaphos.diff_exp` matches inmoose's limma port (t, p, B) on 2- and
+  3-group designs, with and without the trend prior.
 * Moderated F on 2-group == moderated t^2 (Wald identity).
 """
 
 from __future__ import annotations
+
+import importlib.util
 
 import anndata as ad
 import numpy as np
@@ -17,7 +19,6 @@ import pandas as pd
 import pytest
 from scipy.special import polygamma
 
-from alphaphos.stats.diff_exp import _HAS_STATS_DEPS
 from alphaphos.stats.linear_model import (
     contrasts_fit,
     lm_fit,
@@ -31,9 +32,10 @@ from alphaphos.stats.moderated import (
     moderate_variance,
 )
 
+# inmoose is only needed to check alphaPhos against it.
 _needs_inmoose = pytest.mark.skipif(
-    not _HAS_STATS_DEPS,
-    reason="inmoose + patsy not installed; run `pip install alphaPhos[stats]`.",
+    importlib.util.find_spec("inmoose") is None,
+    reason="inmoose not installed; run `pip install alphaPhos[stats]`.",
 )
 
 # ---------------------------------------------------------------------------
@@ -162,43 +164,82 @@ def _make_two_group_adata(n=8, p=500, effect_features=50, seed=0):
     return adata
 
 
-@_needs_inmoose
-class TestModeratedTMatchesInmoose:
-    """Numerical parity check: the clean-room Smyth 2004 stack must match
-    the inmoose (R-limma port) 2-group path to floating-point machine
-    precision.  This is the strongest possible validation short of R
-    itself."""
+def _inmoose_tables(adata, contrasts: dict[str, tuple[str, str]], *, trend: bool):
+    """inmoose's ``lmFit -> contrasts_fit -> eBayes -> topTable``, called directly."""
+    from inmoose import limma
 
-    def test_two_group_matches_diff_exp_limma(self):
+    groups = adata.obs["group"].astype(str).to_numpy()
+    levels = sorted(set(groups))
+    design = pd.DataFrame({lv: (groups == lv).astype(float) for lv in levels})
+    fit = limma.lmFit(pd.DataFrame(np.asarray(adata.X, dtype=float).T), design)
+    coefs = list(fit.coefficients.columns)
+    cmat = pd.DataFrame(0.0, index=coefs, columns=list(contrasts))
+    for name, (trt, ctrl) in contrasts.items():
+        cmat.loc[coefs[levels.index(trt)], name] = 1.0
+        cmat.loc[coefs[levels.index(ctrl)], name] = -1.0
+    fit2 = limma.eBayes(limma.contrasts_fit(fit, cmat), trend=trend)
+    out = {}
+    for name in contrasts:
+        tt = pd.DataFrame(limma.topTable(fit2, coef=name, number=np.inf)).sort_index()
+        tt.index = adata.var_names
+        out[name] = tt
+    return out
+
+
+def _make_three_group_adata(n_per=4, p=600, seed=1):
+    rng = np.random.default_rng(seed)
+    mean = rng.normal(20, 2, p)
+    sd = 0.1 + 0.4 * np.exp(-(mean - 14) / 4)  # variance falls with intensity
+    groups = np.repeat(["A", "B", "C"], n_per)
+    X = mean[None, :] + rng.normal(0, 1, (groups.size, p)) * sd
+    X[groups == "B", :40] += rng.normal(0, 2, 40)
+    adata = ad.AnnData(
+        X=X,
+        obs=pd.DataFrame({"group": groups}, index=[f"s{i}" for i in range(groups.size)]),
+        var=pd.DataFrame(index=[f"g{i}" for i in range(p)]),
+    )
+    adata.layers["intensity_log2"] = adata.X.copy()
+    return adata
+
+
+@_needs_inmoose
+class TestDiffExpMatchesInmoose:
+    """Since 0.25.2 :func:`alphaphos.diff_exp` runs on the clean-room stack only.
+    It must reproduce inmoose's limma port: same moderated t, p-values, ``B``
+    and average expression, with and without the intensity trend."""
+
+    @pytest.mark.parametrize("trend", [True, False])
+    def test_two_group(self, trend):
         import alphaphos as ap
 
         adata = _make_two_group_adata()
-        r_inmoose = ap.diff_exp_limma(adata, condition_column="group", comparison=("A", "B"))
-        r_joint = ap.diff_exp_limma_contrasts(
-            adata,
-            condition_column="group",
-            contrasts={"A_vs_B": ("A", "B")},
-            joint=True,
-        )["A_vs_B"]
+        ours = ap.diff_exp(
+            adata, condition_column="group", contrasts=("A", "B"), advanced={"trend": trend}
+        )
+        ref = _inmoose_tables(adata, {"A_vs_B": ("A", "B")}, trend=trend)["A_vs_B"]
+        np.testing.assert_allclose(ours["log2fc"], ref["log2FoldChange"], rtol=1e-12)
+        np.testing.assert_allclose(ours["t_stat"], ref["stat"], rtol=1e-9)
+        np.testing.assert_allclose(ours["p_value"], ref["pvalue"], rtol=1e-8)
+        np.testing.assert_allclose(ours["fdr"], ref["adj_pvalue"], rtol=1e-8)
+        np.testing.assert_allclose(ours["B"], ref["B"], rtol=1e-8, atol=1e-8)
+        np.testing.assert_allclose(ours["ave_expr"], ref["AveExpr"], rtol=1e-12)
+        # The standard error is log2fc / t; inmoose's lfcSE is the unscaled SD.
+        np.testing.assert_allclose(ours["se"], ref["log2FoldChange"] / ref["stat"], rtol=1e-9)
 
-        common = r_inmoose.index.intersection(r_joint.index)
-        # log2fc is a pure linear-model coefficient -> bit-exact.
-        np.testing.assert_array_equal(
-            r_inmoose.loc[common, "log2fc"].to_numpy(),
-            r_joint.loc[common, "log2fc"].to_numpy(),
+    @pytest.mark.parametrize("trend", [True, False])
+    def test_three_groups_two_contrasts_on_one_fit(self, trend):
+        import alphaphos as ap
+
+        adata = _make_three_group_adata()
+        contrasts = {"BvA": ("B", "A"), "CvA": ("C", "A")}
+        ours = ap.diff_exp(
+            adata, condition_column="group", contrasts=contrasts, advanced={"trend": trend}
         )
-        # t and p differ only in the last-bit noise of the trigamma_inverse
-        # solver + t.sf implementation.
-        np.testing.assert_allclose(
-            r_inmoose.loc[common, "t_stat"].to_numpy(),
-            r_joint.loc[common, "t_stat"].to_numpy(),
-            atol=1e-10,
-        )
-        np.testing.assert_allclose(
-            r_inmoose.loc[common, "p_value"].to_numpy(),
-            r_joint.loc[common, "p_value"].to_numpy(),
-            atol=1e-10,
-        )
+        ref = _inmoose_tables(adata, contrasts, trend=trend)
+        for name in contrasts:
+            np.testing.assert_allclose(ours[name]["t_stat"], ref[name]["stat"], rtol=1e-9)
+            np.testing.assert_allclose(ours[name]["p_value"], ref[name]["pvalue"], rtol=1e-8)
+            np.testing.assert_allclose(ours[name]["B"], ref[name]["B"], rtol=1e-8, atol=1e-8)
 
 
 # ---------------------------------------------------------------------------
@@ -263,26 +304,33 @@ class TestModeratedF:
 
 
 # ---------------------------------------------------------------------------
-# diff_exp_limma_contrasts: joint=False path (loop over 2-group)
+# diff_exp(joint=False): each contrast on its own two groups
 # ---------------------------------------------------------------------------
 
 
-@_needs_inmoose
-class TestLoopContrasts:
-    def test_joint_false_equals_diff_exp_limma_per_pair(self):
-        # joint=False should return identical columns to a manual loop of
-        # diff_exp_limma calls (since it *is* that loop internally).
+class TestPerPairFit:
+    def test_joint_false_equals_a_fit_on_the_two_groups(self):
         import alphaphos as ap
 
-        adata = _make_two_group_adata()
-        r_loop = ap.diff_exp_limma_contrasts(
-            adata,
-            condition_column="group",
-            contrasts={"A_vs_B": ("A", "B")},
-            joint=False,
-        )["A_vs_B"]
-        r_direct = ap.diff_exp_limma(adata, condition_column="group", comparison=("A", "B"))
-        pd.testing.assert_frame_equal(r_loop, r_direct)
+        adata = _make_three_group_adata()
+        per_pair = ap.diff_exp(
+            adata, condition_column="group", contrasts=[("B", "A"), ("C", "A")], joint=False
+        )
+        for name, (trt, ctrl) in {"B_vs_A": ("B", "A"), "C_vs_A": ("C", "A")}.items():
+            sub = adata[adata.obs["group"].isin([trt, ctrl])].copy()
+            direct = ap.diff_exp(sub, condition_column="group", contrasts=(trt, ctrl))
+            pd.testing.assert_frame_equal(per_pair[name], direct, check_like=False)
+
+    def test_joint_pools_the_variance_of_all_levels(self):
+        import alphaphos as ap
+
+        adata = _make_three_group_adata()
+        joint = ap.diff_exp(adata, condition_column="group", contrasts=("B", "A"))
+        pair = ap.diff_exp(adata, condition_column="group", contrasts=("B", "A"), joint=False)
+        np.testing.assert_allclose(joint["log2fc"], pair["log2fc"], rtol=1e-12)
+        # 12 samples - 3 groups vs 8 samples - 2 groups of residual df.
+        assert not np.allclose(joint["t_stat"], pair["t_stat"])
+        assert joint.attrs["joint"] is True and pair.attrs["joint"] is False
 
 
 # ---------------------------------------------------------------------------

@@ -1,4 +1,4 @@
-"""Observed-only differential expression + on/off detection.
+"""On/off detection and provenance of imputed values.
 
 Guards against a well-known failure mode of impute-then-limma on small
 groups: when hybrid imputation fills a whole comparison group with the
@@ -7,7 +7,7 @@ t-test reports an inflated fold-change and over-confident FDR for
 every one of those "on/off" features -- entirely driven by invented
 numbers.
 
-Three tools, composable + also wrapped in one call:
+Two tools:
 
 - :func:`on_off_detection` -- report per-feature detection call
   (``on_in_treatment``, ``on_in_control``, ``both``, ``absent``) with the
@@ -17,14 +17,18 @@ Three tools, composable + also wrapped in one call:
   cannot be significant -- the smallest attainable p-value is 0.1 -- which
   is the honest answer for such a design.
 - :func:`annotate_imputed_provenance` -- add per-hit observation counts
-  and an ``imputed_driven`` flag to an existing ``diff_exp_limma``
-  result.  Users then either filter or clearly mark those rows.
-- :func:`diff_exp_limma_observed_only` -- headline convenience: on/off
-  detect + strict per-group completeness filter + hybrid impute (which
-  now only fills sparse cells, not whole groups) + limma + provenance.
-  Returns ``(limma_result, on_off_table)``.  ``imputer=None`` leaves out the
-  imputation altogether: the remaining gaps stay missing and every site is
-  fitted on its observed values.
+  and an ``imputed_driven`` flag to a :func:`alphaphos.diff_exp` result
+  computed on an imputed matrix.  Users then either filter or clearly mark
+  those rows.
+
+Without imputation, :func:`alphaphos.diff_exp` tests every site on its
+measured values, and the sites it cannot test (seen in one group only) are
+the ones :func:`on_off_detection` reports::
+
+    on_off = ap.on_off_detection(adata, condition_column="cond", comparison=("EGF", "ctrl"))
+    result = ap.diff_exp(adata, condition_column="cond", contrasts=("EGF", "ctrl"))
+
+``diff_exp_limma_observed_only``, which combined the two, was removed in 0.25.2.
 
 The pattern matches the community convention (MSstats, Perseus's
 present/absent call, DEqMS) of separating **detection** (feature seen
@@ -84,7 +88,7 @@ def on_off_detection(
         Column in ``adata.obs`` that carries the group labels.
     comparison
         ``(treatment, control)`` tuple.  Same convention as
-        :func:`diff_exp_limma`; positive log2FC / "on_in_treatment"
+        :func:`alphaphos.diff_exp`; positive log2FC / "on_in_treatment"
         means up in ``treatment``.
     min_observed_per_group
         Threshold count for calling a feature "present" in a group.
@@ -132,7 +136,7 @@ def on_off_detection(
     (less input, a worse run), many sites differ in detection for that reason
     alone -- compare the number of identified sites per sample first.
     """
-    # Levels are compared as strings, as in diff_exp_limma.
+    # Levels are compared as strings, as in diff_exp.
     treatment, control = str(comparison[0]), str(comparison[1])
     _validate_contrast(adata, condition_column, treatment, control)
     if isinstance(min_observed_per_group, bool) or int(min_observed_per_group) < 1:
@@ -251,8 +255,7 @@ def annotate_imputed_provenance(
     Parameters
     ----------
     diff_exp_result
-        Output of :func:`diff_exp_limma` (or ``diff_exp_limma_contrasts``
-        for a single contrast).  Indexed by feature; index must be a
+        One table from :func:`alphaphos.diff_exp`.  Indexed by feature; index must be a
         subset of ``adata_pre_imputation.var_names``.
     adata_pre_imputation
         The AnnData used to fit limma **before** imputation replaced any
@@ -316,143 +319,6 @@ def annotate_imputed_provenance(
         min_observed_per_group,
     )
     return out
-
-
-def diff_exp_limma_observed_only(
-    adata: ad.AnnData,
-    *,
-    condition_column: str,
-    comparison: tuple[str, str],
-    min_observed_per_group: int = 3,
-    covariates: list[str] | None = None,
-    layer: str | None = LAYER_INTENSITY_LOG2,
-    imputer: str | None = None,
-    imputer_kwargs: dict | None = None,
-    limma_advanced: dict | None = None,
-) -> tuple[pd.DataFrame, pd.DataFrame]:
-    """Headline: run limma only on features observed in both comparison groups.
-
-    The default alphaPhos flow (impute the entire matrix, then run limma)
-    inflates the differential-hit count on the "down" side when a whole
-    group's values for a feature are absent and get filled with the MNAR
-    down-shift.  This function guards against that by:
-
-    1. Computing the on/off table on the pre-imputation AnnData (no NaN
-       filled in yet).
-    2. Filtering to features where BOTH groups have >=
-       ``min_observed_per_group`` observed values.  Features present in
-       only one group are moved to the on/off table, NOT tested by
-       limma.
-    3. By default (``imputer=None``) nothing is imputed: the sites are
-       tested on their observed values.  ``imputer="hybrid"`` or
-       ``"knn"`` fills the sparse cells within an otherwise-observed group
-       first (a whole group cannot be imputed because the filter removed
-       those features); ``"hybrid"`` was the default up to 0.25.0.
-    4. Running :func:`diff_exp_limma` on the strict-filtered matrix.
-    5. Annotating each result row with observation counts and an
-       ``imputed_driven`` flag (kept for transparency; should always be
-       False by construction after the strict filter, but exposed for
-       audit).
-
-    Parameters
-    ----------
-    adata
-        AnnData ``(n_samples, n_sites)`` **before** imputation.  Must
-        carry ``layer`` (default ``"intensity_log2"``) with NaN in
-        missing cells.
-    condition_column, comparison
-        As in :func:`diff_exp_limma`.
-    min_observed_per_group
-        Minimum observed count per group for a feature to be tested by
-        limma.  Default 3.  Features below this in either group are
-        moved to the on/off detection table.
-    covariates
-        Passed through to :func:`diff_exp_limma`.
-    layer
-        The log2 layer to test.  Default ``"intensity_log2"``.
-    imputer
-        ``None`` (default since 0.25.1) skips imputation: the sites are
-        tested on their observed values (``diff_exp_limma(missing="observed")``),
-        each with its own residual df, so no invented value enters the test.
-        ``"hybrid"`` calls :func:`alphaphos.impute_hybrid` on the filtered
-        subset first (the default up to 0.25.0; pass it to reproduce earlier
-        analyses); ``"knn"`` the site-based KNN.  In simulation imputing
-        first cost 14-34 % of the true findings, and with a detection limit
-        that differs between the groups it produced false positives
-        (``docs/modules/stats/index.md``).
-    imputer_kwargs
-        Passed through to the imputer.
-    limma_advanced
-        Passed to :func:`diff_exp_limma` as ``advanced=``.
-
-    Returns
-    -------
-    (limma_result, on_off_table)
-        ``limma_result`` : same shape as :func:`diff_exp_limma`'s output,
-        with the extra provenance columns from
-        :func:`annotate_imputed_provenance`.  Index restricted to
-        features with ``call == "both"`` in the on/off table.
-
-        ``on_off_table`` : as returned by :func:`on_off_detection`.
-        Its rows with ``call in ("on_in_treatment", "on_in_control")``
-        are the detection-only hits -- reported alongside limma, not as
-        p-values.
-    """
-    from alphaphos.stats.diff_exp import diff_exp_limma
-
-    on_off = on_off_detection(
-        adata,
-        condition_column=condition_column,
-        comparison=comparison,
-        min_observed_per_group=min_observed_per_group,
-        layer=layer,
-    )
-    testable = on_off.index[on_off["call"] == "both"]
-    if len(testable) == 0:
-        raise ValueError(
-            "No features pass strict per-group completeness (call == 'both'); "
-            "loosen min_observed_per_group or check the input."
-        )
-
-    sub = adata[:, testable].copy()
-    if imputer is not None:
-        if layer is None:
-            raise ValueError(
-                "layer=None (test adata.X) cannot be combined with an imputer: the "
-                "imputers write a named layer. Pass the layer name, or imputer=None."
-            )
-        from alphaphos.preprocess.impute import impute_hybrid, impute_knn_site_based
-
-        # The imputer must fill the SAME layer limma will test (a mismatch left
-        # NaN in the tested slot before 0.24).
-        imputer_kwargs = {**dict(imputer_kwargs or {}), "layer": layer}
-        if imputer == "hybrid":
-            sub = impute_hybrid(sub, **imputer_kwargs)
-        elif imputer == "knn":
-            sub = impute_knn_site_based(sub, **imputer_kwargs)
-        else:
-            raise ValueError(f"imputer={imputer!r} not recognised; use 'hybrid', 'knn', or None")
-
-    result = diff_exp_limma(
-        sub,
-        condition_column=condition_column,
-        comparison=comparison,
-        covariates=covariates,
-        layer=layer,
-        advanced=limma_advanced,
-        # Only reached with NaN when imputer is None; the filter above already
-        # guarantees this many observations per group.
-        min_obs_per_group=max(1, int(min_observed_per_group)),
-    )
-    result = annotate_imputed_provenance(
-        result,
-        adata_pre_imputation=adata,
-        condition_column=condition_column,
-        comparison=comparison,
-        min_observed_per_group=min_observed_per_group,
-        layer=layer,
-    )
-    return result, on_off
 
 
 # ---------------------------------------------------------------------------
