@@ -20,6 +20,7 @@ from alphaphos.constants import (
     UNS_IMPUTATION,
 )
 from alphaphos.preprocess.impute import impute_hybrid, impute_knn_site_based, record_imputation
+from alphaphos.stats.diff_exp import _HAS_STATS_DEPS
 
 # rows = samples, columns = sites.  One missing cell at (sample 2, site 0).
 KNN_X = np.array(
@@ -360,6 +361,7 @@ class TestPimmsWrapperRecord:
         assert LAYER_IS_IMPUTED not in a.layers
         np.testing.assert_array_equal(a.layers[LAYER_INTENSITY_LOG2], HYBRID_X)
 
+    @pytest.mark.skipif(not _HAS_STATS_DEPS, reason="complete matrix: inmoose + patsy path")
     def test_differential_test_reports_the_pimms_values(self, stubbed_pimms):
         # Given an object imputed by the wrapper
         from alphaphos.stats import diff_exp_limma, methods_text

@@ -26,6 +26,7 @@ from alphaphos.stats import (
     on_off_detection,
     p_value_diagnostics,
 )
+from alphaphos.stats.diff_exp import _HAS_STATS_DEPS
 from alphaphos.stats.moderated import fit_f_dist
 from alphaphos.stats.protein_adjust import match_sites_to_proteins
 
@@ -382,6 +383,7 @@ class TestImputedInput:
         assert on_measured.attrs["imputation"] is None
         assert on_imputed.attrs["imputation"]["methods"] == ("knn_site_based",)
 
+    @pytest.mark.skipif(not _HAS_STATS_DEPS, reason="complete matrix: inmoose + patsy path")
     def test_share_refers_to_the_samples_of_the_comparison(self):
         from alphaphos.preprocess.impute import impute_knn_site_based
 

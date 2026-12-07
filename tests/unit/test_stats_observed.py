@@ -29,6 +29,7 @@ from alphaphos.stats import (
     diff_exp_limma_contrasts,
     diff_exp_limma_observed_only,
 )
+from alphaphos.stats.diff_exp import _HAS_STATS_DEPS
 from alphaphos.stats.linear_model import (
     contrasts_fit,
     fit_prior,
@@ -874,6 +875,7 @@ class TestContrastsEntryPoint:
         assert "df_residual" not in table.columns
         assert table["p_value"].notna().all()
 
+    @pytest.mark.skipif(not _HAS_STATS_DEPS, reason="complete matrix: inmoose + patsy path")
     def test_per_pair_loop_passes_the_missing_value_options(self):
         adata = _adata(seed=7)
         looped = diff_exp_limma_contrasts(
