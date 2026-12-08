@@ -18,7 +18,7 @@ is external (``alphaphos.resources.external("ptm_functional_db.parquet")``).
 
 Kinase-substrate inference lives in
 :func:`alphaphos.enrichment.kinase_activity` (ULM / MLM on the OmniPath
-or PTM-DB network, with a null measured on the samples); gene-level pathway ORA lives in
+or PTM-DB network); gene-level pathway ORA lives in
 :func:`alphaphos.enrichment.pathway_enrichment` (gseapy Enrichr against
 GO / KEGG / Reactome / Hallmark libraries); gene-level preranked GSEA
 lives in :func:`alphaphos.enrichment.pathway_gsea` (rank-based
@@ -50,7 +50,6 @@ from alphaphos.enrichment.enrich import gsea, library_redundancy, ora
 from alphaphos.enrichment.ksea import (
     fetch_omnipath_ks_network,
     kinase_activity,
-    kinase_activity_calibrated,
     load_ptm_ks_network,
 )
 from alphaphos.enrichment.libraries import emit_libraries, load_gmt, load_libraries
@@ -90,7 +89,6 @@ __all__ = [
     "gsea",
     "library_redundancy",
     "kinase_activity",
-    "kinase_activity_calibrated",
     "fetch_omnipath_ks_network",
     "load_ptm_ks_network",
     "pathway_enrichment",

@@ -4,7 +4,7 @@ Landing page for new users.  Read this first: it inventories the public
 API and walks a decision tree from raw MS output to publication-ready
 tables and figures.
 
-Version-tied to **alphaPhos 0.25.3** (December 2026); check `ap.__version__`
+Version-tied to **alphaPhos 0.25.4** (December 2026); check `ap.__version__`
 on a newer release.  Per-module deep dives live under
 [`docs/modules/`](modules/); an alpha-tester onboarding note is at
 [`docs/alpha-tester-guide.md`](alpha-tester-guide.md); the "why these
@@ -33,7 +33,7 @@ Every name below is accessible as `ap.<name>` (top level) or
 | **Preprocessing** | `ap.` top | `filter_by_completeness`, `impute_hybrid`, `impute_knn_site_based`, `impute_pimms` *(new in 0.20)*, `batch_correct_combat`, `add_kinase_windows`, `load_fasta` |
 | **Statistics** | `ap.stats.*` | `diff_exp` (one contrast or several; one table or a dict of tables), `diff_exp_anova` (multi-group F), `anova_hits`, `on_off_detection`, `design_matrix`, `DesignMatrix` |
 | **Kinase scoring** | `ap.kinase.library` | `score_kinases`, `predict_kinases` (Yaffe / Johnson 2023 PSSMs via the `kinase_library` package) |
-| **KSEA -- curated networks** | `ap.enrichment.*` | `kinase_activity` (ULM / MLM on OmniPath / PTM-DB kinase-substrate edges; `null="relabel"` calibrates the p-values on your samples), `fetch_omnipath_ks_network`, `load_ptm_ks_network` |
+| **KSEA -- curated networks** | `ap.enrichment.*` | `kinase_activity` (decoupler's ULM / MLM on OmniPath / PTM-DB kinase-substrate edges; read as a ranking), `fetch_omnipath_ks_network`, `load_ptm_ks_network` |
 | **KSEA -- PSSM-predicted substrates** | `ap.kinase.*` | `kinase_enrichment_from_diffexp` (Fisher per direction), `kinase_mea` (GSEA-style, full ranking), `kinase_enrichment_binary` (custom foreground/background). Sequence-based: covers sites with no database evidence; needs `add_kinase_windows` first |
 | **Site enrichment** | `ap.enrichment.*` | `ora`, `gsea`, `canonicalise_site_ids`, `emit_libraries`, `load_libraries`, `load_gmt`, `match_sites`, `attach_site_ids`, `parse_alphaphos_key` |
 | **Gene enrichment** | `ap.enrichment.*` | `pathway_enrichment` (Enrichr ORA), `pathway_gsea` (preranked GSEA) |
@@ -136,8 +136,7 @@ for Class-I filtering, completeness, and imputer choice.
     │             diff_exp_result, network="omnipath"|"ptm_db"|DataFrame,
     │             method="ulm"|"mlm")
     │       (needs SIGNED input -- per-contrast t_stat / log2fc, NOT ANOVA output;
-    │        a ranking -- for p-values that hold, pass the samples:
-    │        kinase_activity(adata, condition_column, contrast=(trt, ctrl)))
+    │        read the result as a ranking)
     └── PSSM-predicted substrates (Yaffe Kinase Library; no database needed,
         covers novel sites) -- run ap.add_kinase_windows first
             ap.kinase.kinase_mea(diff_exp_result, ...)              GSEA-style, full ranking

@@ -14,8 +14,7 @@ for a site that is not a substrate), over the tested sites:
 These are the univariate and multivariate linear models of Badia-i-Mompel et
 al. 2022 (decoupler), written here from their definition; ULM is the
 linear-model form of the KSEA z-score (Wiredja et al. 2017).  Every function
-takes a matrix of statistics, one row per contrast (the real one and, for the
-calibrated null, the relabelled ones).
+takes a matrix of statistics, one row per contrast.
 """
 
 from __future__ import annotations
@@ -220,10 +219,10 @@ def score_kinases(
 ) -> KinaseScores:
     """ULM or MLM scores of every row of ``values`` (sites in columns).
 
-    The first row is the real contrast: it decides which kinases are scored
-    (``min_substrates`` tested substrates) and, for MLM, which kinases are
-    fitted as one because their weights agree on its tested sites.  Further
-    rows (relabelled contrasts) are scored with the same kinases.
+    The first row decides which kinases are scored (``min_substrates``
+    tested substrates) and, for MLM, which kinases are fitted as one because
+    their weights agree on its tested sites.  Further rows are scored with
+    the same kinases.
 
     Raises ``ValueError`` when no kinase has enough tested substrates and
     ``RuntimeError`` when MLM cannot separate the kinases in the first row.
