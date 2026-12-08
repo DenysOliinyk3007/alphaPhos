@@ -17,8 +17,8 @@ libraries derived from it ship in the wheel; the database parquet itself
 is external (``alphaphos.resources.external("ptm_functional_db.parquet")``).
 
 Kinase-substrate inference lives in
-:func:`alphaphos.enrichment.kinase_activity` (decoupler ULM on the
-OmniPath or PTM-DB network); gene-level pathway ORA lives in
+:func:`alphaphos.enrichment.kinase_activity` (ULM / MLM on the OmniPath
+or PTM-DB network, with a null measured on the samples); gene-level pathway ORA lives in
 :func:`alphaphos.enrichment.pathway_enrichment` (gseapy Enrichr against
 GO / KEGG / Reactome / Hallmark libraries); gene-level preranked GSEA
 lives in :func:`alphaphos.enrichment.pathway_gsea` (rank-based

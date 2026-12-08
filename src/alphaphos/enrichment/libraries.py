@@ -15,7 +15,7 @@ Three library types ship in v1 (design doc, phase 1):
 
 **KINASE_SUBSTRATE** is intentionally NOT emitted as a separate GMT:
 :func:`alphaphos.enrichment.kinase_activity` covers kinase-activity
-inference directly (decoupler ULM + OmniPath / PTM-DB) and
+inference directly (ULM / MLM on OmniPath / PTM-DB) and
 :mod:`alphaphos.kinase.library` covers sequence-based PWM prediction.
 This enrichment module's differentiator is the functional-effect /
 disease-variant / functional-score axis, which those tools don't touch.

@@ -14,8 +14,6 @@ import pandas as pd
 import pytest
 from scipy import stats
 
-pytest.importorskip("decoupler")
-
 from alphaphos.enrichment import (
     TEST_FIXTURE_PATH,
     kinase_activity,
@@ -182,7 +180,9 @@ class TestKinaseActivitySynthetic:
             }
         )
         for method in ("ulm", "mlm"):
-            result = kinase_activity(diff_exp, network=net, method=method, min_substrates=5)
+            result = kinase_activity(
+                diff_exp, network=net, method=method, min_substrates=5, stat_col="log2fc"
+            )
             assert len(result) == 12
             expected = stats.false_discovery_control(result["p_value"].to_numpy(), method="bh")
             np.testing.assert_allclose(result["fdr"].to_numpy(), expected)
@@ -192,21 +192,29 @@ class TestKinaseActivitySynthetic:
 
     def test_ulm_p_value_is_that_of_a_regression_over_all_sites(self):
         diff_exp, net = self._make_synthetic_result("KIN_UP5", "KIN_DOWN5")
-        result = kinase_activity(diff_exp, network=net, method="ulm", min_substrates=5)
+        result = kinase_activity(
+            diff_exp, network=net, method="ulm", min_substrates=5, stat_col="log2fc"
+        )
         row = result.set_index("kinase").loc["KIN_UP5"]
         member = diff_exp.index.isin(net.loc[net["source"] == "KIN_UP5", "target"]).astype(float)
         fit = stats.linregress(member, diff_exp["log2fc"].to_numpy())
-        assert row["score"] == pytest.approx(fit.slope / fit.stderr, rel=1e-4)
-        assert row["p_value"] == pytest.approx(fit.pvalue, rel=1e-3)
+        assert row["score"] == pytest.approx(fit.slope / fit.stderr, rel=1e-10)
+        assert row["p_value"] == pytest.approx(fit.pvalue, rel=1e-10)
 
     def test_untested_sites_are_left_out_and_counted(self):
         diff_exp, net = self._make_synthetic_result("KIN_UP6", "KIN_DOWN6")
         with_untested = diff_exp.copy()
         untested = with_untested.index[::7]
         with_untested.loc[untested, "log2fc"] = np.nan
-        result = kinase_activity(with_untested, network=net, method="ulm", min_substrates=5)
+        result = kinase_activity(
+            with_untested, network=net, method="ulm", min_substrates=5, stat_col="log2fc"
+        )
         reference = kinase_activity(
-            diff_exp.drop(index=untested), network=net, method="ulm", min_substrates=5
+            diff_exp.drop(index=untested),
+            network=net,
+            method="ulm",
+            min_substrates=5,
+            stat_col="log2fc",
         )
         pd.testing.assert_frame_equal(result, reference)
         provenance = result.attrs["provenance"]
@@ -217,16 +225,20 @@ class TestKinaseActivitySynthetic:
         diff_exp, net = self._make_synthetic_result("KIN_UP7", "KIN_DOWN7")
         twin = net.loc[net["source"] == "KIN_UP7"].assign(source="KIN_TWIN")
         result = kinase_activity(
-            diff_exp, network=pd.concat([net, twin]), method="mlm", min_substrates=5
+            diff_exp,
+            network=pd.concat([net, twin]),
+            method="mlm",
+            min_substrates=5,
+            stat_col="log2fc",
         ).set_index("kinase")
         assert result.loc["KIN_TWIN", "score"] == result.loc["KIN_UP7", "score"]
         assert result.loc["KIN_TWIN", "p_value"] == result.loc["KIN_UP7", "p_value"]
         assert result.loc["KIN_UP7", "score"] > 5
         assert result.attrs["provenance"]["identical_substrate_sets"] == [["KIN_TWIN", "KIN_UP7"]]
         # The twin does not disturb the others.
-        alone = kinase_activity(diff_exp, network=net, method="mlm", min_substrates=5).set_index(
-            "kinase"
-        )
+        alone = kinase_activity(
+            diff_exp, network=net, method="mlm", min_substrates=5, stat_col="log2fc"
+        ).set_index("kinase")
         assert result.loc["KIN_DOWN7", "score"] == pytest.approx(alone.loc["KIN_DOWN7", "score"])
 
     def test_mlm_refuses_sets_that_are_combinations_of_others(self):
@@ -234,7 +246,11 @@ class TestKinaseActivitySynthetic:
         union = net.loc[net["source"].isin(["KIN_UP8", "KIN_DOWN8"])].assign(source="KIN_BOTH")
         with pytest.raises(RuntimeError, match="ulm"):
             kinase_activity(
-                diff_exp, network=pd.concat([net, union]), method="mlm", min_substrates=5
+                diff_exp,
+                network=pd.concat([net, union]),
+                method="mlm",
+                min_substrates=5,
+                stat_col="log2fc",
             )
 
     def test_min_substrates_filter(self):
@@ -299,12 +315,124 @@ class TestKinaseActivitySynthetic:
 
     def test_provenance_stamped(self):
         diff_exp, net = self._make_synthetic_result("KIN_UP4", "KIN_DOWN4")
-        result = kinase_activity(diff_exp, network=net, method="ulm", min_substrates=5)
+        result = kinase_activity(
+            diff_exp, network=net, method="ulm", min_substrates=5, stat_col="log2fc"
+        )
         prov = result.attrs["provenance"]
         assert prov["method"] == "ulm"
         assert prov["network"] == "user_supplied"
         assert prov["n_kinases_tested"] == len(result)
-        assert "decoupler_version" in prov
+        assert prov["null"] == "independent"
+        assert prov["engine"] == "alphaphos"
+
+
+# ---------------------------------------------------------------------------
+# kinase_activity — one function: the input decides what is possible
+# ---------------------------------------------------------------------------
+
+
+def _overlapping_network(seed: int = 1, n_sites: int = 800, n_kinases: int = 25, weights=None):
+    """Kinases with random, overlapping substrate sets; K03 responds."""
+    rng = np.random.default_rng(seed)
+    sites = np.array([f"P{i:05d}_S{i}" for i in range(n_sites)])
+    table = pd.DataFrame({"log2fc": rng.normal(size=n_sites)}, index=sites)
+    rows = []
+    for k in range(n_kinases):
+        targets = rng.choice(sites, size=int(rng.integers(5, 60)), replace=False)
+        rows.append(pd.DataFrame({"source": f"K{k:02d}", "target": targets, "weight": 1.0}))
+    net = pd.concat(rows, ignore_index=True)
+    if weights is not None:
+        net["weight"] = rng.choice(weights, size=len(net))
+    table.loc[net.loc[net["source"] == "K03", "target"], "log2fc"] += 1.5
+    return table, net
+
+
+class TestNullArgument:
+    def test_a_table_allows_the_independent_null_only(self):
+        table, net = _overlapping_network()
+        with pytest.raises(ValueError, match="null='relabel' measures the null spread"):
+            kinase_activity(table, stat_col="log2fc", network=net, null="relabel")
+        result = kinase_activity(table, stat_col="log2fc", network=net, null="independent")
+        assert result.attrs["provenance"]["null"] == "independent"
+
+    def test_sample_arguments_with_a_table_are_refused(self):
+        table, net = _overlapping_network()
+        with pytest.raises(ValueError, match="condition_column, contrast describe"):
+            kinase_activity(
+                table, stat_col="log2fc", network=net, condition_column="c", contrast=("a", "b")
+            )
+        with pytest.raises(ValueError, match="moderate describe"):
+            kinase_activity(table, stat_col="log2fc", network=net, moderate=True)
+
+    def test_bad_arguments(self):
+        table, net = _overlapping_network()
+        with pytest.raises(ValueError, match="null must be"):
+            kinase_activity(table, stat_col="log2fc", network=net, null="permutation")
+        with pytest.raises(ValueError, match="min_substrates must be an integer >= 1"):
+            kinase_activity(table, stat_col="log2fc", network=net, min_substrates=0)
+        with pytest.raises(TypeError, match="AnnData .* or a pandas DataFrame"):
+            kinase_activity(table.to_numpy(), network=net)
+
+    def test_fdr_method_is_deprecated(self):
+        table, net = _overlapping_network()
+        with pytest.warns(DeprecationWarning, match="fdr_method"):
+            kinase_activity(table, stat_col="log2fc", network=net, fdr_method="bh")
+
+
+class TestMlmIsTheJointRegression:
+    def test_scores_are_the_t_values_of_one_least_squares_fit(self):
+        # Given kinases with overlapping substrate sets and signed weights
+        table, net = _overlapping_network(weights=[-1.0, 0.5, 1.0])
+        # When MLM scores them
+        result = kinase_activity(table, stat_col="log2fc", network=net, method="mlm")
+        # Then every score is the t-value of the kinase's coefficient in one
+        # regression with an intercept and all kinases
+        kinases = sorted(net["source"].unique())
+        W = (
+            net.pivot_table(index="target", columns="source", values="weight", aggfunc="first")
+            .reindex(index=table.index, columns=kinases)
+            .fillna(0.0)
+            .to_numpy()
+        )
+        X = np.hstack([np.ones((len(table), 1)), W])
+        y = table["log2fc"].to_numpy()
+        beta, *_ = np.linalg.lstsq(X, y, rcond=None)
+        resid = y - X @ beta
+        df = len(y) - X.shape[1]
+        se = np.sqrt(resid @ resid / df * np.diag(np.linalg.inv(X.T @ X)))
+        expected = pd.Series(beta[1:] / se[1:], index=kinases)
+        got = result.set_index("kinase")["score"]
+        np.testing.assert_allclose(got.loc[kinases], expected, rtol=1e-9)
+        np.testing.assert_allclose(
+            result.set_index("kinase").loc[kinases, "p_value"],
+            2 * stats.t.sf(np.abs(expected), df),
+            rtol=1e-9,
+        )
+
+
+class TestMatchesDecoupler:
+    """The scores are those of decoupler's ULM / MLM (run where it is installed)."""
+
+    @pytest.mark.parametrize("method", ["ulm", "mlm"])
+    @pytest.mark.parametrize("weights", [None, [-1.0, 0.5, 1.0]])
+    def test_scores_and_p_values(self, method, weights):
+        dc = pytest.importorskip("decoupler")
+        table, net = _overlapping_network(weights=weights)
+        ours = kinase_activity(table, stat_col="log2fc", network=net, method=method)
+        ours = ours.set_index("kinase")
+        fn = dc.mt.ulm if method == "ulm" else dc.mt.mlm
+        data = pd.DataFrame([table["log2fc"].to_numpy()], index=["c"], columns=table.index)
+        score, p = fn(data=data, net=net, tmin=5, verbose=False)
+        score, p = score.iloc[0].astype(float), p.iloc[0].astype(float)
+        assert set(ours.index) == set(score.index)
+        np.testing.assert_allclose(ours.loc[score.index, "score"], score, rtol=1e-10)
+        if method == "ulm":
+            # decoupler returns Benjamini-Hochberg-adjusted p-values for ULM
+            np.testing.assert_allclose(ours.loc[p.index, "fdr"], p, rtol=1e-6)
+        else:
+            # ... and raw p-values for MLM, floored at machine epsilon
+            above = p > 1e-15
+            np.testing.assert_allclose(ours.loc[p.index[above], "p_value"], p[above], rtol=1e-9)
 
 
 # ---------------------------------------------------------------------------
@@ -340,7 +468,9 @@ class TestAlphaphosKeyAutoConversion:
                 "weight": 1.0,
             }
         )
-        result = kinase_activity(diff_exp, network=net, method="ulm", min_substrates=5)
+        result = kinase_activity(
+            diff_exp, network=net, method="ulm", min_substrates=5, stat_col="log2fc"
+        )
         # If canonicalisation worked, MY_KIN should surface with a strong positive score
         assert (result["kinase"] == "MY_KIN").any()
         row = result[result["kinase"] == "MY_KIN"].iloc[0]
@@ -401,8 +531,11 @@ class TestEGFRealData:
             network="omnipath",
             min_substrates=5,
             cache_path=OMNIPATH_CACHE,
+            stat_col="log2fc",
         )
-        ksea_ptm = kinase_activity(egf_result, method="ulm", network="ptm_db", min_substrates=5)
+        ksea_ptm = kinase_activity(
+            egf_result, method="ulm", network="ptm_db", min_substrates=5, stat_col="log2fc"
+        )
         top20_o = set(ksea_omni.sort_values("score", ascending=False).head(20)["kinase"])
         top20_p = set(ksea_ptm.sort_values("score", ascending=False).head(20)["kinase"])
         overlap = top20_o & top20_p
@@ -421,6 +554,7 @@ class TestEGFRealData:
             network="omnipath",
             min_substrates=5,
             cache_path=OMNIPATH_CACHE,
+            stat_col="log2fc",
         )
         groups = ksea.attrs["provenance"]["identical_substrate_sets"]
         assert groups, "expected kinases with identical substrate sets in OmniPath"
@@ -436,7 +570,9 @@ class TestEGFRealData:
     def test_mlm_succeeds_on_high_confidence_ptm_db(self, egf_result):
         # A smaller / higher-confidence network is what MLM wants.
         small_net = load_ptm_ks_network(require_curated=True, min_curation_confidence="high")
-        ksea = kinase_activity(egf_result, method="mlm", network=small_net, min_substrates=5)
+        ksea = kinase_activity(
+            egf_result, method="mlm", network=small_net, min_substrates=5, stat_col="log2fc"
+        )
         assert not ksea.empty
         top10 = set(ksea.sort_values("score", ascending=False).head(10)["kinase"])
         expected = {"MAPKAPK2", "EGFR", "MAPK1", "MAP2K1", "BRAF"}

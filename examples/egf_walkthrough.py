@@ -34,12 +34,12 @@
 # 11. Kinase-motif PWM scoring (`alphaphos.kinase.library`, requires
 #     `kinase_library`)
 # 12. KSEA kinase-activity inference (`alphaphos.enrichment.kinase_activity`,
-#     requires `decoupler` + `omnipath`)
+#     requires `omnipath` on first use)
 #
 # **Prerequisites:**
 #
 # * `pip install -e ".[stats]"` for ComBat (the limma test needs no extra).
-# * `bokeh`, `kinase_library`, `decoupler`, `omnipath` for the optional
+# * `bokeh`, `kinase_library`, `omnipath` for the optional
 #   sections. Each optional section is guarded with `try/except`; the rest
 #   of the notebook works without them.
 
@@ -334,8 +334,8 @@ except Exception as e:
 # ## 12 — KSEA (kinase activity inference)
 #
 # Runs `alphaphos.enrichment.ksea.kinase_activity` on the diff-exp result.
-# Wraps `decoupler`'s ULM (univariate linear model — the modern
-# replacement for the classical Wiredja 2017 KSEA z-score) against the
+# Scores kinases by ULM (univariate linear model — the linear-model form
+# of the classical Wiredja 2017 KSEA z-score) against the
 # OmniPath kinase-substrate network. Auto-canonicalises the alphaphos
 # site keys to OmniPath's `Protein_AApos` format internally.
 

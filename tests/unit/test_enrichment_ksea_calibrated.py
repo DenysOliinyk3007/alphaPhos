@@ -14,17 +14,13 @@ import pytest
 from scipy import sparse, stats
 
 pytest.importorskip("anndata")
-pytest.importorskip("decoupler")
 import anndata as ad
 
 from alphaphos.constants import LAYER_INTENSITY_LOG2
 from alphaphos.enrichment import kinase_activity, kinase_activity_calibrated
-from alphaphos.enrichment.ksea.calibrated import (
-    _collapse_variants,
-    _ulm_scores,
-    _unit_level_df,
-)
-from alphaphos.stats import diff_exp_limma_contrasts
+from alphaphos.enrichment.ksea._scores import collapse_variants, substrate_counts, ulm_scores
+from alphaphos.enrichment.ksea.calibrated import _unit_level_df
+from alphaphos.stats import diff_exp
 
 SET_SIZE = 20
 
@@ -95,8 +91,8 @@ def _patients(seed: int = 0, *, n_patients_per_group: int = 4, n_sites: int = 50
 
 def _run(adata, net, **kwargs):
     kwargs.setdefault("condition_column", "cond")
-    kwargs.setdefault("comparison", ("case", "ctrl"))
-    return kinase_activity_calibrated(adata, network=net, **kwargs)
+    kwargs.setdefault("contrast", ("case", "ctrl"))
+    return kinase_activity(adata, network=net, **kwargs)
 
 
 # ---------------------------------------------------------------------------
@@ -109,9 +105,7 @@ class TestScoreIsThePlainScore:
     def test_score_and_naive_p_equal_kinase_activity(self, stat_col):
         # Given an experiment and its differential test
         adata, net = _experiment(seed=1, rho=0.3, effect=0.6)
-        table = diff_exp_limma_contrasts(
-            adata, condition_column="cond", contrasts={"contrast": ("case", "ctrl")}
-        )["contrast"]
+        table = diff_exp(adata, condition_column="cond", contrasts=("case", "ctrl"))
 
         # When both functions score the kinases
         plain = kinase_activity(table, stat_col=stat_col, network=net).set_index("kinase")
@@ -120,9 +114,8 @@ class TestScoreIsThePlainScore:
         # Then score, plain p-value and substrate counts agree
         assert set(plain.index) == set(calibrated.index)
         plain = plain.loc[calibrated.index]
-        # decoupler computes in single precision
-        np.testing.assert_allclose(calibrated["score"], plain["score"], rtol=1e-4)
-        np.testing.assert_allclose(calibrated["p_value_naive"], plain["p_value"], rtol=1e-3)
+        np.testing.assert_allclose(calibrated["score"], plain["score"], rtol=1e-12)
+        np.testing.assert_allclose(calibrated["p_value_naive"], plain["p_value"], rtol=1e-12)
         assert (calibrated["n_substrates"] == plain["n_substrates"]).all()
 
     def test_result_has_one_row_per_kinase_sorted_by_p(self):
@@ -157,6 +150,75 @@ class TestScoreIsThePlainScore:
         np.testing.assert_allclose(
             result["fdr"], stats.false_discovery_control(result["p_value"]), rtol=1e-12
         )
+
+
+class TestOneFunction:
+    """``kinase_activity`` on the samples: ``null=`` picks the reference."""
+
+    def test_the_samples_default_to_the_relabelled_null(self):
+        adata, net = _experiment(seed=2)
+        result = _run(adata, net, n_permutations=20)
+        assert "null_sd" in result.columns
+        assert result.attrs["provenance"]["null"] == "relabel"
+
+    @pytest.mark.parametrize("method", ["ulm", "mlm"])
+    def test_independent_null_is_the_table_route(self, method):
+        # Given an experiment
+        adata, net = _experiment(seed=3, rho=0.3, effect=0.6)
+        # When kinase_activity runs on the samples with the independent null,
+        # and on the table of the same test
+        direct = _run(adata, net, null="independent", method=method)
+        table = diff_exp(adata, condition_column="cond", contrasts=("case", "ctrl"))
+        via_table = kinase_activity(table, network=net, method=method)
+        # Then the results are identical; the provenance adds the test
+        pd.testing.assert_frame_equal(direct, via_table)
+        assert direct.attrs["provenance"]["treatment"] == "case"
+        assert direct.attrs["provenance"]["null"] == "independent"
+
+    def test_mlm_with_the_relabelled_null(self):
+        adata, net = _experiment(seed=4, rho=0.3, effect=0.6)
+        relabel = _run(adata, net, method="mlm", n_permutations=30).set_index("kinase")
+        independent = _run(adata, net, method="mlm", null="independent").set_index("kinase")
+        np.testing.assert_allclose(
+            relabel["score"], independent.loc[relabel.index, "score"], rtol=1e-12
+        )
+        np.testing.assert_allclose(
+            relabel["p_value_naive"], independent.loc[relabel.index, "p_value"], rtol=1e-12
+        )
+        assert np.isfinite(relabel["null_sd"]).all()
+        assert relabel.attrs["provenance"]["method"] == "mlm"
+
+    def test_refusals(self):
+        adata, net = _experiment(seed=0)
+        with pytest.raises(ValueError, match="needs condition_column= and contrast="):
+            kinase_activity(adata, network=net)
+        with pytest.raises(ValueError, match=r"one \(treatment, control\) pair"):
+            _run(adata, net, contrast=[("case", "ctrl"), ("ctrl", "case")])
+        with pytest.raises(ValueError, match="need null='relabel'"):
+            _run(adata, net, null="independent", moderate=True)
+        with pytest.raises(ValueError, match="key_column applies to a result table"):
+            _run(adata, net, key_column="site")
+
+    def test_too_few_relabelings_point_to_the_independent_null(self):
+        adata, net = _experiment(seed=0, n_per_group=2, missing=0.0)
+        with pytest.raises(ValueError, match="null='independent'"):
+            _run(adata, net)
+        assert len(_run(adata, net, null="independent")) == 8
+
+
+class TestDeprecatedAlias:
+    def test_kinase_activity_calibrated_warns_and_is_the_relabelled_null(self):
+        adata, net = _experiment(seed=5, rho=0.2)
+        with pytest.warns(DeprecationWarning, match="kinase_activity_calibrated is deprecated"):
+            old = kinase_activity_calibrated(
+                adata,
+                condition_column="cond",
+                comparison=("case", "ctrl"),
+                network=net,
+                n_permutations=20,
+            )
+        new = _run(adata, net, null="relabel", n_permutations=20)
+        pd.testing.assert_frame_equal(old, new)
 
 
 # ---------------------------------------------------------------------------
@@ -334,6 +396,7 @@ class TestCallContract:
         adata, net = _experiment(seed=9, rho=0.2)
         before = adata.layers[LAYER_INTENSITY_LOG2].copy()
         obs_columns = list(adata.obs.columns)
+        layers = list(adata.layers)  # anndata >= 0.13 also lists X, as None
         first = _run(adata, net, n_permutations=20, seed=3)
         second = _run(adata, net, n_permutations=20, seed=3)
         other = _run(adata, net, n_permutations=20, seed=4)
@@ -343,7 +406,7 @@ class TestCallContract:
         )
         np.testing.assert_array_equal(adata.layers[LAYER_INTENSITY_LOG2], before)
         assert list(adata.obs.columns) == obs_columns
-        assert list(adata.layers) == [LAYER_INTENSITY_LOG2]
+        assert list(adata.layers) == layers
 
     def test_only_the_two_levels_are_used(self):
         adata, net = _experiment(seed=9)
@@ -388,9 +451,9 @@ class TestRefusals:
         with pytest.raises(ValueError, match="n_permutations must be >= 5"):
             _run(adata, net, n_permutations=3)
         with pytest.raises(ValueError, match="must be different levels"):
-            _run(adata, net, comparison=("case", "case"))
+            _run(adata, net, contrast=("case", "case"))
         with pytest.raises(ValueError, match=r"level\(s\) \['treated'\] not in"):
-            _run(adata, net, comparison=("treated", "ctrl"))
+            _run(adata, net, contrast=("treated", "ctrl"))
         with pytest.raises(KeyError, match="unit_column 'animal' not in adata.obs"):
             _run(adata, net, unit_column="animal")
         with pytest.raises(ValueError, match="block_model='random' needs block_column"):
@@ -417,14 +480,14 @@ class TestCollapseVariants:
     def test_largest_magnitude_wins_and_keeps_its_sign(self):
         values = np.array([[1.0, -3.0, 2.0, np.nan, 0.5], [np.nan, np.nan, -1.0, 4.0, 0.0]])
         group = np.array([0, 0, 1, 1, -1])  # two site ids; the last key has none
-        out = _collapse_variants(values, group, 3)
+        out = collapse_variants(values, group, 3)
         np.testing.assert_array_equal(out[:, 0], [-3.0, np.nan])
         np.testing.assert_array_equal(out[:, 1], [2.0, 4.0])
         assert np.isnan(out[:, 2]).all()  # a site id without any key
 
     def test_zero_is_a_tested_value(self):
         values = np.array([[0.0, np.nan], [np.nan, np.nan]])
-        out = _collapse_variants(values, np.array([0, 0]), 1)
+        out = collapse_variants(values, np.array([0, 0]), 1)
         assert out[0, 0] == 0.0 and np.isnan(out[1, 0])
 
     def test_matches_the_plain_function_on_multiplicity_variants(self):
@@ -438,10 +501,11 @@ class TestCollapseVariants:
         plain = kinase_activity(table, stat_col="t_stat", network=net)
 
         group = np.r_[np.arange(40), np.arange(10)]
-        per_site = _collapse_variants(table["t_stat"].to_numpy()[None, :], group, 40)
+        per_site = collapse_variants(table["t_stat"].to_numpy()[None, :], group, 40)
         membership = sparse.csr_matrix((np.arange(40) < 15).astype(float)[:, None])
-        scores, n_substrates = _ulm_scores(per_site, membership)
-        assert scores[0, 0] == pytest.approx(float(plain["score"].iloc[0]), rel=1e-4)
+        scores = ulm_scores(per_site, membership)
+        n_substrates = substrate_counts(per_site, membership)
+        assert scores[0, 0] == pytest.approx(float(plain["score"].iloc[0]), rel=1e-12)
         assert n_substrates[0, 0] == 15
 
 
@@ -453,7 +517,8 @@ class TestUlmScores:
         membership = np.zeros((200, 2))
         membership[:25, 0] = 1.0
         membership[40:90, 1] = rng.uniform(0.5, 2.0, size=50)  # weighted network
-        scores, n_substrates = _ulm_scores(values, sparse.csr_matrix(membership))
+        scores = ulm_scores(values, sparse.csr_matrix(membership))
+        n_substrates = substrate_counts(values, sparse.csr_matrix(membership))
         for row in range(3):
             tested = np.isfinite(values[row])
             for kinase in range(2):
@@ -464,5 +529,5 @@ class TestUlmScores:
     def test_kinase_without_tested_substrate_has_no_score(self):
         values = np.r_[np.full(10, np.nan), np.arange(30.0)][None, :]
         membership = sparse.csr_matrix((np.arange(40) < 10).astype(float)[:, None])
-        scores, n_substrates = _ulm_scores(values, membership)
-        assert np.isnan(scores[0, 0]) and n_substrates[0, 0] == 0
+        scores = ulm_scores(values, membership)
+        assert np.isnan(scores[0, 0]) and substrate_counts(values, membership)[0, 0] == 0

@@ -12,7 +12,7 @@ Two bundled sources plus BYO:
 - **User-supplied DataFrame** -- validated against the same schema
   (``source``, ``target``, ``weight``).
 
-All three feed decoupler's ULM / MLM methods via
+All three feed the ULM / MLM scores of
 :func:`alphaphos.enrichment.ksea.kinase_activity`.
 
 Target-id format
@@ -54,7 +54,7 @@ def fetch_omnipath_ks_network(
     cache_path: str | Path | None = None,
     overwrite_cache: bool = False,
 ) -> pd.DataFrame:
-    """Fetch a kinase-substrate network from OmniPath, formatted for decoupler.
+    """Fetch a kinase-substrate network from OmniPath (``source`` / ``target`` / ``weight``).
 
     Parameters
     ----------
@@ -148,7 +148,7 @@ def load_ptm_ks_network(
     require_curated: bool = True,
     min_curation_confidence: Literal["high", "medium", "low"] | None = None,
 ) -> pd.DataFrame:
-    """Build a decoupler-compatible KS network from the PTM functional DB.
+    """Build a kinase-substrate network (``source`` / ``target`` / ``weight``) from the PTM functional DB.
 
     Uses ``substrate_uniprot`` + ``residue`` + ``position`` for the target
     site id and ``enzyme_gene`` for the source kinase.  Deduplicates on
@@ -244,7 +244,7 @@ def load_ptm_ks_network(
 
 
 def validate_network(net: pd.DataFrame) -> pd.DataFrame:
-    """Verify a caller-supplied network has the decoupler schema.
+    """Verify a caller-supplied network has the ``source`` / ``target`` / ``weight`` schema.
 
     Required columns: ``source``, ``target``.  ``weight`` is auto-filled
     with 1.0 when missing.  All other columns are preserved for

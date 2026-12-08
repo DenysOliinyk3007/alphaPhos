@@ -6,7 +6,7 @@ impute+limma for comparison) -> kinase activity (OmniPath) -> pathway ORA (Enric
 Spectronaut and the DIA-NN search of the same six raw files, followed by a
 cross-engine comparison of the biology that comes out.
 
-Needs the ``[enrichment]`` extra (gseapy, decoupler, omnipath) and network access
+Needs the ``[enrichment]`` extra (gseapy, omnipath) and network access
 for Enrichr / the first OmniPath fetch.  Data paths default to the lab machine.
 
     python docs/benchmark/e2e_egf_hela.py [--sn PATH] [--diann PATH] [--cache DIR]
