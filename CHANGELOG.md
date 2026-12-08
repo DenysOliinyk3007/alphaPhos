@@ -8,6 +8,50 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 While in `0.x`, breaking API changes may appear in any MINOR bump (`0.1 → 0.2`).
 `1.0.0` will mark the first stable public API.
 
+## [0.25.5] - 2026-12-08
+
+The Kinase Library wrappers follow the authors' substrate rule, and the
+docs say how far their p-values can be trusted.
+
+### Upgrade notes -- changes that alter results
+
+- **`kinase_mea`, `kinase_enrichment_from_diffexp` and
+  `kinase_enrichment_binary` assign sites to kinases by the published rule**:
+  the top 15 Ser/Thr kinases (Johnson et al. 2023, Methods) and the top 8
+  tyrosine kinases (the kinase-library MEA notebook) by percentile rank.
+  `kl_method` defaults to `"percentile_rank"` and `kl_thresh` to `None`,
+  which resolves per kinase pool (`PUBLISHED_RANK_THRESHOLDS`).  Up to 0.25.4
+  the default was `kl_method="percentile", kl_thresh=90` for both pools; pass
+  these to keep the old sets.  A `kl_thresh` without `kl_method` now means a
+  rank (top-N), not a percentile.
+- `kl_thresh` also takes a dict `{"ser_thr": ..., "tyrosine": ...}`;
+  `kl_method` accepts `"score_rank"` and `"percentile_rank"`.
+- The hit list of `kinase_enrichment_from_diffexp` is unchanged
+  (`fdr < 0.05`, `|log2fc| >= 0.585`).
+
+### Validated
+
+- `kinase_mea` on 70 null comparisons (every 4 vs 4 split of the 8 dishes of
+  one condition, EGF-stimulated HeLa, 5,500 sites; 311 Ser/Thr kinases):
+  6.3 % of kinases at p < 0.05, a kinase at FDR 5 % in 14 % of the
+  comparisons, at most 3 in one.  The percentile >= 90 rule gave 7.3 % and
+  16 % but up to 92 kinases in one comparison; ranking by `t_stat` gave
+  12.6 % and 29 %.  On the real EGF vs ctrl comparison the default calls 72
+  kinases at FDR 5 % (192 with the old rule), led by RSK3, p90RSK, p70S6K,
+  RSK2 and SGK3.
+
+### Added
+
+- `docs/benchmark/calibration_benchmark.py mea-null`: `kinase_mea` on null
+  comparisons of your own data (local files only).
+
+### Changed
+
+- `docs/modules/kinase.md`: the substrate rule with its sources, the null
+  calibration table, family-level reading of the results, `rank_col="log2fc"`
+  rather than `"t_stat"` for MEA; the tyrosine kinome reference is
+  Yaron-Barir et al. 2024 (it was misattributed).
+
 ## [0.25.4] - 2026-12-08
 
 The kinase test is decoupler's ULM / MLM again, and only that: the

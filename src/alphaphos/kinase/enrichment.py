@@ -9,9 +9,9 @@ Three statistical frameworks, all wrapping ``kinase_library``:
   kinase, per direction (up / down / most-significant).
 
 - :func:`kinase_mea` — **GSEA-style** weighted Kolmogorov-Smirnov via
-  ``gseapy``. Operates on the full ranked list (no hard threshold).
-  Returns NES + p-value + FDR per kinase. The most rigorous of the three
-  (uses every site's rank, not a binarised threshold).
+  ``gseapy`` (the Kinase Library's motif enrichment analysis, MEA).
+  Operates on the full ranked list (no hard threshold). Returns NES +
+  p-value + FDR per kinase.
 
 - :func:`kinase_enrichment_binary` — direct **foreground/background**
   Fisher's exact. For when you have a custom site set (e.g. a cluster
@@ -21,6 +21,23 @@ Three statistical frameworks, all wrapping ``kinase_library``:
 All three operate on the same machinery: kinase-library scores each site
 against every kinase PWM, then statistical tests pick out kinases whose
 substrate sets are non-randomly distributed in the foreground / ranking.
+
+**Substrate rule.**  By default a site is a candidate substrate of the kinases
+it ranks highest for: the top 15 Ser/Thr kinases (Johnson et al. 2023) and
+the top 8 tyrosine kinases, by percentile rank
+(``kl_method="percentile_rank"``) -- the convention of the Kinase Library
+authors.
+
+**How far to trust the p-values.**  The tests treat the sites as independent
+and the kinase sets are large (~240 sites each with the top-15 rule on a
+5,500-site table) and overlap heavily within kinase families, so the nominal
+p-values are too small.  On 70 null comparisons of a cell-line experiment
+(4 vs 4 dishes of one condition) :func:`kinase_mea` gave p < 0.05 for 6 % of
+the kinases with the default rule and 7 % with a percentile >= 90 rule, but
+the latter produced up to 92 kinases at FDR < 0.05 in a single comparison;
+on null splits of a patient cohort it gave 34 %.  Read the results as a
+ranking; kinases of one family (RSK1-4, p70S6K, SGK, AKT) come out together
+and cannot be told apart by motif.
 
 Pipeline position
 -----------------
@@ -65,7 +82,44 @@ logger = logging.getLogger(__name__)
 # ---------------------------------------------------------------------------
 
 KinType = Literal["ser_thr", "tyrosine"]
-KLMethod = Literal["score", "percentile"]
+KLMethod = Literal["percentile_rank", "percentile", "score_rank", "score"]
+KL_METHODS = ("percentile_rank", "percentile", "score_rank", "score")
+
+#: Top-N kinases per site counted as its candidate kinases, as used by the
+#: Kinase Library authors: 15 Ser/Thr (Johnson et al. 2023, Methods; the
+#: package's MEA notebook) and 8 tyrosine kinases (the package's MEA notebook).
+PUBLISHED_RANK_THRESHOLDS: dict[str, int] = {"ser_thr": 15, "tyrosine": 8}
+
+
+def _pool_thresholds(
+    kl_method: str,
+    kl_thresh: float | dict[str, float] | None,
+    kin_types: tuple[str, ...],
+) -> dict[str, float]:
+    """The substrate threshold of every kinase pool.
+
+    ``kl_thresh=None`` takes the published top-N per pool and needs
+    ``kl_method="percentile_rank"``; a number applies to every pool; a dict
+    gives one value per pool.
+    """
+    if kl_method not in KL_METHODS:
+        raise ValueError(f"kl_method must be one of {KL_METHODS}; got {kl_method!r}")
+    unknown = [kt for kt in kin_types if kt not in PUBLISHED_RANK_THRESHOLDS]
+    if unknown:
+        raise ValueError(f"kin_types must be 'ser_thr' and/or 'tyrosine'; got {unknown}")
+    if kl_thresh is None:
+        if kl_method != "percentile_rank":
+            raise ValueError(
+                f"kl_thresh is required with kl_method={kl_method!r}: only 'percentile_rank' has "
+                "published defaults (top 15 Ser/Thr, top 8 tyrosine kinases per site)."
+            )
+        return {kt: PUBLISHED_RANK_THRESHOLDS[kt] for kt in kin_types}
+    if isinstance(kl_thresh, dict):
+        missing = [kt for kt in kin_types if kt not in kl_thresh]
+        if missing:
+            raise ValueError(f"kl_thresh has no value for kinase pool(s) {missing}")
+        return {kt: kl_thresh[kt] for kt in kin_types}
+    return dict.fromkeys(kin_types, kl_thresh)
 
 
 def _check_lookup(sequence_lookup: pd.Series) -> pd.Series:
@@ -215,8 +269,8 @@ def kinase_enrichment_from_diffexp(
     pval_col: str = "fdr",
     lfc_thresh: float = 0.585,
     pval_thresh: float = 0.05,
-    kl_method: KLMethod = "percentile",
-    kl_thresh: int = 90,
+    kl_method: KLMethod = "percentile_rank",
+    kl_thresh: float | dict[str, float] | None = None,
     kin_types: tuple[KinType, ...] = ("ser_thr", "tyrosine"),
     dedup_sequences: bool = True,
     quiet: bool = True,
@@ -247,12 +301,17 @@ def kinase_enrichment_from_diffexp(
     lfc_thresh, pval_thresh
         Thresholds for calling a site "up", "down", or unchanged.
     kl_method
-        Per-site kinase scoring metric — ``"percentile"`` (recommended;
-        normalises against a reference phosphoproteome) or ``"score"``.
+        How a site is assigned to kinases.  ``"percentile_rank"`` (default):
+        the site counts for the kinases it ranks highest for, by percentile
+        -- the Kinase Library convention.  ``"percentile"``: percentile
+        (0-100) at or above ``kl_thresh``.  ``"score_rank"`` / ``"score"``:
+        the same on the raw PWM score.
     kl_thresh
-        Cutoff above which a site is counted as a candidate substrate of a
-        kinase. For ``"percentile"`` this is in 0-100 (default 90 = top
-        10%); for ``"score"`` it's the raw PWM log-score.
+        The threshold for ``kl_method``.  ``None`` (default): the published
+        top-N per pool, 15 Ser/Thr and 8 tyrosine kinases
+        (:data:`PUBLISHED_RANK_THRESHOLDS`; needs ``"percentile_rank"``).  A
+        number applies to every pool; a dict ``{"ser_thr": ..., "tyrosine":
+        ...}`` sets one per pool.
     kin_types
         Which kinase pools to enrich. By default both — tyrosine kinases
         are tested separately because they share no PWMs with ser/thr.
@@ -276,8 +335,11 @@ def kinase_enrichment_from_diffexp(
     Notes
     -----
     Direct port of ``DiffPhosData.kinase_enrichment``; pandas-friendly
-    output extracted from ``combined_enrichment_results``.
+    output extracted from ``combined_enrichment_results``.  The Kinase Library
+    authors call sites at adjusted p <= 0.1 (Ser/Thr); the default here is
+    the stricter ``fdr < 0.05`` with ``|log2fc| >= 0.585``.
     """
+    thresholds = _pool_thresholds(kl_method, kl_thresh, kin_types)
     kinase_library = require_kinase_library("kinase_enrichment_from_diffexp")
 
     df = _merge_in_seq(
@@ -303,7 +365,10 @@ def kinase_enrichment_from_diffexp(
     def _one(kt: str) -> pd.DataFrame:
         with kl_context(quiet):
             res = dpd.kinase_enrichment(
-                kin_type=kt, kl_method=kl_method, kl_thresh=kl_thresh, enrichment_type="both"
+                kin_type=kt,
+                kl_method=kl_method,
+                kl_thresh=thresholds[kt],
+                enrichment_type="both",
             )
         return res.combined_enrichment_results.copy()
 
@@ -321,8 +386,8 @@ def kinase_mea(
     *,
     id_col: str | None = None,
     rank_col: str = "log2fc",
-    kl_method: KLMethod = "percentile",
-    kl_thresh: int = 90,
+    kl_method: KLMethod = "percentile_rank",
+    kl_thresh: float | dict[str, float] | None = None,
     permutation_num: int = 1000,
     seed: int = 42,
     threads: int = 1,
@@ -349,8 +414,10 @@ def kinase_mea(
     id_col
         Column holding the site keys; ``None`` (default) uses the index.
     rank_col
-        What the sites get ordered by — ``"log2fc"`` (signed effect) or
-        ``"t_stat"`` (moderated t; accounts for per-site variability).
+        What the sites get ordered by.  ``"log2fc"`` (default; the signed
+        effect, the Kinase Library's first example).  Avoid ``"t_stat"``
+        here: on null comparisons of a cell-line experiment it doubled the
+        share of kinases at p < 0.05 (13 % vs 6 %).
     kl_method, kl_thresh
         How each site's "is this a substrate of kinase X" call is made
         (see :func:`kinase_enrichment_from_diffexp`).
@@ -383,6 +450,7 @@ def kinase_mea(
         ``Subs fraction``, ``Leading substrates``.  Pools that fail are
         omitted with a warning; ``RuntimeError`` if all fail.
     """
+    thresholds = _pool_thresholds(kl_method, kl_thresh, kin_types)
     kinase_library = require_kinase_library("kinase_mea")
 
     df = _merge_in_seq(
@@ -404,7 +472,7 @@ def kinase_mea(
             res = rpd.mea(
                 kin_type=kt,
                 kl_method=kl_method,
-                kl_thresh=kl_thresh,
+                kl_thresh=thresholds[kt],
                 permutation_num=permutation_num,
                 seed=seed,
                 threads=threads,
@@ -427,8 +495,8 @@ def kinase_enrichment_binary(
     background_sites: pd.Index | list[str],
     sequence_lookup: pd.Series,
     *,
-    kl_method: KLMethod = "percentile",
-    kl_thresh: int = 90,
+    kl_method: KLMethod = "percentile_rank",
+    kl_thresh: float | dict[str, float] | None = None,
     enrichment_type: Literal["enriched", "depleted", "both"] = "both",
     kin_types: tuple[KinType, ...] = ("ser_thr", "tyrosine"),
     dedup_sequences: bool = True,
@@ -468,6 +536,7 @@ def kinase_enrichment_binary(
         ``log2_freq_factor``, ``fisher_pval``, ``fisher_adj_pval``.  Pools
         that fail are omitted with a warning; ``RuntimeError`` if all fail.
     """
+    thresholds = _pool_thresholds(kl_method, kl_thresh, kin_types)
     kinase_library = require_kinase_library("kinase_enrichment_binary")
 
     fg = _build_seq_frame(foreground_sites, sequence_lookup, dedup_sequences=dedup_sequences)
@@ -483,7 +552,7 @@ def kinase_enrichment_binary(
             res = ed.kinase_enrichment(
                 kin_type=kt,
                 kl_method=kl_method,
-                kl_thresh=kl_thresh,
+                kl_thresh=thresholds[kt],
                 enrichment_type=enrichment_type,
             )
         return res.enrichment_results.copy()

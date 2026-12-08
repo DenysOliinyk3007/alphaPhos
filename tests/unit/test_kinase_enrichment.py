@@ -141,7 +141,13 @@ class TestDiffphosKsea:
         # Tight thresholds — fewer sites should hit fg, so log2_freq_factors
         # will move (we don't pin exact numbers, just that the call succeeds)
         out = kinase_enrichment_from_diffexp(
-            df, seq, id_col="protein", lfc_thresh=1.5, pval_thresh=0.01, kl_thresh=95
+            df,
+            seq,
+            id_col="protein",
+            lfc_thresh=1.5,
+            pval_thresh=0.01,
+            kl_method="percentile",
+            kl_thresh=95,
         )
         assert "ser_thr" in out
 

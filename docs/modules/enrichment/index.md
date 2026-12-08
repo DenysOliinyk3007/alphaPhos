@@ -52,8 +52,8 @@ the patients of one disease group of a tissue cohort; 46-115 comparisons):
 | site-set `gsea` on kinase-substrate sets | 14-15 % | not measured (300 permutations cannot reach it) |
 | site-set `ora` on kinase-substrate sets | 5-7 % | 20-37 % |
 | `pathway_gsea` | 7 % | 67-70 % (gseapy's FDR q-value) |
-| Kinase Library `kinase_mea` | 34 % | 94-96 % |
-| Kinase Library Fisher enrichment (`kinase_enrichment_from_diffexp`) | 8-14 % | 33-61 % |
+| Kinase Library `kinase_mea` (percentile ≥ 90, the default up to 0.25.4) | 34 % | 94-96 % |
+| Kinase Library Fisher enrichment (`kinase_enrichment_from_diffexp`, percentile ≥ 90) | 8-14 % | 33-61 % |
 
 The kinase-activity row is from 115 comparisons and is reproduced by
 `docs/benchmark/calibration_benchmark.py null-splits`; the others are from a one-off audit
