@@ -1,4 +1,4 @@
-r"""Calibration of the differential tests and of the kinase test.
+r"""Calibration of the differential tests and of the kinase tests.
 
 The calibration numbers in ``docs/modules/stats/index.md``,
 ``docs/modules/enrichment/ksea.md`` and ``docs/design/assessment_2026-12.md``
@@ -29,14 +29,22 @@ come from this script.  Three experiments::
         --group-column disease --unit-column patient --covariate region \
         --max-splits 1000 --network ks_network.parquet
 
-``null-splits`` reads local files and makes no network request.  ``--network``
-is a parquet with ``source`` / ``target`` / ``weight`` columns, for example a
-cached OmniPath table.
+    # 4. The Kinase Library's motif enrichment (kinase_mea) on null comparisons:
+    #    the samples (or units) of one level split into two halves, every
+    #    split up to --max-splits; needs kinase-library and the windows of
+    #    ap.add_kinase_windows in var["kinase_sequence"]:
+    python docs/benchmark/calibration_benchmark.py mea-null sites.h5ad out.json \
+        --group-column condition --max-splits 35
+
+``null-splits`` and ``mea-null`` read local files and make no network request.
+``--network`` is a parquet with ``source`` / ``target`` / ``weight`` columns,
+for example a cached OmniPath table.
 
 Seeds are fixed: a rerun on the same installation gives the same numbers.  Run
 times on a laptop: ``de-sim`` about 40 minutes, ``kinase-sim`` 5 to 15 minutes
 per design, ``null-splits`` about 10 seconds per split for the differential
-tests and a second more with the kinase test.
+tests and a second more with the kinase test, ``mea-null`` about 15 seconds
+per split for 5,500 sites.
 """
 
 from __future__ import annotations
@@ -467,6 +475,98 @@ def run_null_splits(args: argparse.Namespace) -> None:
 # ---------------------------------------------------------------------------
 
 
+# ---------------------------------------------------------------------------
+# 4. Kinase Library motif enrichment (kinase_mea) on null comparisons
+# ---------------------------------------------------------------------------
+
+#: (name, kinase_mea arguments): the default, the default ranked by t, and the
+#: percentile >= 90 rule that was alphaPhos's default up to 0.25.4.
+MEA_TESTS = (
+    ("top_n_log2fc", {"rank_col": "log2fc"}),
+    ("top_n_t_stat", {"rank_col": "t_stat"}),
+    ("percentile90_log2fc", {"rank_col": "log2fc", "kl_method": "percentile", "kl_thresh": 90}),
+)
+
+
+def _mea_tables(
+    table: pd.DataFrame, sequences: pd.Series, *, permutation_num: int, threads: int
+) -> dict[str, pd.DataFrame]:
+    """The Ser/Thr result of every variant of ``MEA_TESTS`` on one result table."""
+    out = {}
+    for name, kwargs in MEA_TESTS:
+        res = ap.kinase.kinase_mea(
+            table,
+            sequences,
+            kin_types=("ser_thr",),
+            permutation_num=permutation_num,
+            threads=threads,
+            **kwargs,
+        )["ser_thr"]
+        out[name] = pd.DataFrame(
+            {
+                "p_value": pd.to_numeric(res["p-value"], errors="coerce"),
+                "fdr": pd.to_numeric(res["FDR"], errors="coerce"),
+            }
+        )
+    return out
+
+
+def run_mea_null(args: argparse.Namespace) -> None:
+    full = ad.read_h5ad(args.h5ad)
+    if args.sequence_column not in full.var.columns:
+        raise SystemExit(
+            f"var[{args.sequence_column!r}] is missing: run ap.add_kinase_windows first."
+        )
+    sequences = full.var[args.sequence_column]
+    covariates = list(args.covariate or [])
+    groups = full.obs[args.group_column].astype(str)
+    levels = args.levels or sorted(groups.unique())
+    rng = np.random.default_rng(0)
+    rows = []
+    t_start = time.time()
+    for level in levels:
+        sub = full[(groups == level).to_numpy()].copy()
+        unit = (
+            sub.obs[args.unit_column].astype(str)
+            if args.unit_column
+            else pd.Series(sub.obs_names.astype(str), index=sub.obs_names)
+        )
+        combos = half_splits(sorted(unit.unique()), args.max_splits, rng)
+        print(
+            f"{level}: {sub.n_obs} samples, {unit.nunique()} units, {len(combos)} splits",
+            flush=True,
+        )
+        for combo in combos:
+            sub.obs["pseudo"] = np.where(unit.isin(combo).to_numpy(), "b", "a")
+            table = ap.diff_exp(
+                sub, condition_column="pseudo", contrasts=("b", "a"), covariates=covariates or None
+            )
+            tables = _mea_tables(
+                table, sequences, permutation_num=args.permutations, threads=args.threads
+            )
+            row = {"level": level, "split": list(combo)}
+            for name, res in tables.items():
+                row[f"{name}_n"] = len(res)
+                row[f"{name}_p05"] = float((res["p_value"] < 0.05).mean())
+                row[f"{name}_fdr_hits"] = int((res["fdr"] < 0.05).sum())
+            rows.append(row)
+        print(f"  done {level} at {time.time() - t_start:.0f}s", flush=True)
+
+    frame = pd.DataFrame(rows)
+    summary = {
+        name: {
+            "kinases": float(frame[f"{name}_n"].median()),
+            "share_p_below_0.05": float(frame[f"{name}_p05"].mean()),
+            "splits_with_fdr_hits": float((frame[f"{name}_fdr_hits"] > 0).mean()),
+            "max_fdr_hits": int(frame[f"{name}_fdr_hits"].max()),
+        }
+        for name, _ in MEA_TESTS
+    }
+    print(pd.DataFrame(summary).T.round(4).to_string(), flush=True)
+    with open(args.out, "w") as fh:
+        json.dump({"summary": summary, "splits": rows}, fh, indent=1, default=float)
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     commands = parser.add_subparsers(dest="command", required=True)
@@ -492,6 +592,18 @@ def main() -> None:
     real.add_argument("--max-splits", type=int, default=12, help="per level")
     real.add_argument("--network", help="parquet with source / target / weight columns")
 
+    mea = commands.add_parser("mea-null", help="kinase_mea on null comparisons")
+    mea.add_argument("h5ad")
+    mea.add_argument("out")
+    mea.add_argument("--group-column", required=True)
+    mea.add_argument("--unit-column", help="default: every sample is its own unit")
+    mea.add_argument("--covariate", action="append")
+    mea.add_argument("--levels", nargs="*", help="levels to split, in this order (default: all)")
+    mea.add_argument("--max-splits", type=int, default=35, help="per level")
+    mea.add_argument("--sequence-column", default="kinase_sequence")
+    mea.add_argument("--permutations", type=int, default=1000)
+    mea.add_argument("--threads", type=int, default=1)
+
     args = parser.parse_args()
     warnings.filterwarnings("ignore")
     logging.disable(logging.CRITICAL)
@@ -499,6 +611,8 @@ def main() -> None:
         run_de_sim(args.out, args.repetitions, args.scenarios)
     elif args.command == "kinase-sim":
         run_kinase_sim(args.out, args.n_per_group, args.effect, args.repetitions)
+    elif args.command == "mea-null":
+        run_mea_null(args)
     else:
         run_null_splits(args)
 

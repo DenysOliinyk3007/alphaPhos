@@ -2,7 +2,7 @@
 
 Sequence-based kinase analysis: attach the ±7 residue window to every collapsed site,
 score the windows against the Yaffe Kinase Library position-weight matrices (Johnson et al.
-*Nature* 2023; Yaromenko et al. 2024 for the tyrosine kinome), and run kinase-set
+*Nature* 2023; Yaron-Barir et al. *Nature* 2024 for the tyrosine kinome), and run kinase-set
 enrichment on a differential result. Everything here works from **sequence alone**, so it
 covers sites with no database evidence — the complement of the network-based
 [`enrichment.kinase_activity`](enrichment/ksea.md) (OmniPath / PTM-DB substrates).
@@ -96,7 +96,7 @@ res = ap.diff_exp(adata, condition_column="condition", contrasts=("EGF", "ctrl")
 res = res[res["p_value"].notna()]   # the tested sites; the others were seen in one group only
 seq = adata.var["kinase_sequence"]
 
-mea = ap.kinase.kinase_mea(res, seq, rank_col="t_stat")           # {"ser_thr": df, "tyrosine": df}
+mea = ap.kinase.kinase_mea(res, seq)                              # {"ser_thr": df, "tyrosine": df}
 mea["ser_thr"].sort_values("NES", ascending=False).head()          # ES, NES, p-value, FDR, Leading substrates
 
 ksea = ap.kinase.kinase_enrichment_from_diffexp(res, seq, lfc_col="log2fc", pval_col="fdr",
@@ -107,18 +107,29 @@ fg = res.index[res["fdr"] < 0.05]
 binary = ap.kinase.kinase_enrichment_binary(fg, res.index, seq)
 ```
 
-- `kinase_mea` — GSEA-style weighted Kolmogorov–Smirnov on the full ranking (no
-  threshold; the most rigorous). `rank_col="t_stat"` is preferable to `"log2fc"` because it
-  accounts for per-site variability. `threads=1` by default (deterministic for a seed).
+- `kinase_mea` — the Kinase Library's motif enrichment analysis (MEA): GSEA-style weighted
+  Kolmogorov–Smirnov on the full ranking via gseapy (no threshold). Rank by `log2fc`
+  (default; the package's first example) -- **not** by `t_stat`, which doubled the false
+  positives on null comparisons (table below). `threads=1` by default (deterministic for a
+  seed).
 - `kinase_enrichment_from_diffexp` — Fisher's exact per direction (up / down vs
-  unchanged); classical KSEA.
+  unchanged), the analysis of Johnson et al. 2023 (one-sided, BH-adjusted). The hit list
+  defaults to `fdr < 0.05` and `|log2fc| ≥ 0.585`; the package's notebook uses adjusted
+  p ≤ 0.1 for Ser/Thr and nominal p ≤ 0.05 for tyrosine kinases.
 - `kinase_enrichment_binary` — Fisher's exact for any foreground / background.
 
 Shared conventions:
 
-- `kl_method="percentile"`, `kl_thresh=90`: a site counts as a candidate substrate of a
-  kinase when its percentile for that kinase is ≥ 90 (top 10 %). `kl_method="score"` uses the
-  raw log2 score threshold instead.
+- **Substrate rule** (`kl_method`, `kl_thresh`): by default a site counts as a candidate
+  substrate of the kinases it ranks highest for by percentile -- the **top 15 Ser/Thr**
+  kinases (Johnson et al. 2023, Methods: "kinases that ranked within the top 15 kinases for
+  the Ser/Thr kinases were considered to be biochemically favoured kinases for that
+  phosphorylation site") and the **top 8 tyrosine** kinases (the package's MEA notebook).
+  This is `kl_method="percentile_rank"` with `kl_thresh=None`, which resolves per pool
+  (`ap.kinase.enrichment.PUBLISHED_RANK_THRESHOLDS`). A number sets one threshold for every
+  pool, a dict `{"ser_thr": ..., "tyrosine": ...}` one per pool; `kl_method="percentile"`
+  with `kl_thresh=90` (the default up to 0.25.4) counts every site at the kinase's 90th
+  percentile or above.
 - **Multiplicity variants** (`…|M1`, `…|M2`) share one window; `dedup_sequences=True`
   (default) keeps one row per window (largest `|rank_col|` for MEA, smallest p for Fisher)
   so no substrate is counted twice.
@@ -127,11 +138,38 @@ Shared conventions:
   warning; if every pool fails a `RuntimeError` is raised.
 - `quiet=True` silences kinase-library's stdout output.
 
-On the EGF HeLa series (DIA-NN, observed-only limma, 12k sites) `kinase_mea` ranks
-ERK1/ERK2, RSK2, p90RSK, AKT1, MAPKAPK2/3 and MSK1/2 up at FDR 0 — the same picture as
-the network-based [`kinase_activity`](enrichment/ksea.md). The tyrosine pool had only 41
-quantified sites (EGFR autophosphorylation sites are on/off events, absent from the limma
-table), so it is uninformative there.
+### How far to trust the p-values
+
+The three tests treat the sites as independent. They are not -- sites move together between
+samples for reasons unrelated to the comparison -- and the motif sets are large (about 240
+sites per Ser/Thr kinase with the top-15 rule on a 5,500-site table) and overlap heavily
+within kinase families. The nominal p-values are therefore too small, and when they fail
+they fail for a whole family at once.
+
+Measured with `kinase_mea` (Ser/Thr pool, 311 kinases) on 70 comparisons in which nothing
+differs: every 4 vs 4 split of the 8 dishes of one condition of an EGF stimulation of HeLa
+cells (8 vs 8 dishes, 5,500 sites seen in ≥ 2/3 of each group, no imputation):
+
+| `kinase_mea` settings | kinases at p < 0.05 (nominal 5 %) | splits with a kinase at FDR 5 % | most kinases at FDR 5 % in one split |
+| --- | --- | --- | --- |
+| **default** (top-15 rank, `log2fc`) | 6.3 % | 14 % | 3 |
+| top-15 rank, `rank_col="t_stat"` | 12.6 % | 29 % | 23 |
+| percentile ≥ 90, `log2fc` (default up to 0.25.4) | 7.3 % | 16 % | 92 |
+
+On null splits of a patient tissue cohort (an earlier audit with the percentile ≥ 90 rule),
+34 % of kinases came out at p < 0.05 and 94-96 % of comparisons had a kinase at FDR 5 %:
+correlation between tissue samples is far stronger than between dishes. The Fisher tests
+see only the false positives of the differential test that defines their hit list (8-14 %
+and 33-61 % on that cohort with nominal p < 0.01 as the hit list).
+
+On the real comparison (EGF vs ctrl, 8 vs 8) the default ranks RSK3, p90RSK, p70S6K, RSK2,
+SGK3 and RSK4 highest, 72 of 311 Ser/Thr kinases at FDR 5 % (192 with the percentile ≥ 90
+rule). The motif cannot tell the members of a kinase family apart: RSK1-4, p70S6K, SGK and
+AKT share the basophilic R-x-x-S/T motif and come out together.
+
+What follows from it: read the results as a ranking of kinase *families*, not as a list of
+significant kinases. `docs/benchmark/calibration_benchmark.py mea-null` repeats the null
+comparisons on your own data (local files only).
 
 ## Kinase names
 
@@ -143,5 +181,8 @@ symbols. Map before comparing the two.
 
 - Johnson JL et al. 2023. *An atlas of substrate specificities for the human serine/threonine
   kinome.* Nature 613:759–766.
-- Yaromenko A et al. 2024. *The tyrosine kinome atlas.* Nature 629:1174–1181.
+- Yaron-Barir TM et al. 2024. *The intrinsic substrate specificity of the human tyrosine
+  kinome.* Nature. doi:10.1038/s41586-024-07407-y.
+- Fang Z, Liu X, Peltz G. 2023. *GSEApy: a comprehensive package for performing gene set
+  enrichment analysis in Python.* Bioinformatics 39:btac757. (The engine of `kinase_mea`.)
 - Wiredja DD et al. 2017. *The KSEA App.* Bioinformatics 33:3489–3491 (classical KSEA).

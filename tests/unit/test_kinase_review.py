@@ -9,19 +9,27 @@ from __future__ import annotations
 
 import subprocess
 import sys
+from types import SimpleNamespace
 
 import anndata as ad
 import numpy as np
 import pandas as pd
 import pytest
 
+from alphaphos.kinase import enrichment as kinase_enrichment
 from alphaphos.kinase.annotation import (
     add_kinase_windows,
     extract_window,
     load_fasta,
     resolve_fasta_accession,
 )
-from alphaphos.kinase.enrichment import _build_seq_frame, _merge_in_seq, _run_pools
+from alphaphos.kinase.enrichment import (
+    PUBLISHED_RANK_THRESHOLDS,
+    _build_seq_frame,
+    _merge_in_seq,
+    _pool_thresholds,
+    _run_pools,
+)
 from alphaphos.kinase.library import _strip_alphaphos_markers, kl_context, require_kinase_library
 
 SEQ = "MKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQAPILSRVGDGTQDNLSGAEKAVQVKVKALPDAQFEVVHSLAKWKRQTLGQHDFSAGEGLYTHMKALRPDEDRLSPLHSVYVDQWDWERVMGDGERQFSTLKSTVEAIWAGIKATEAAVSEEFGLAPFLPDQIHFVHSQELLSRYPDLDAKGRERAIAKDLGAVFLVGIGGKLSDGHRHDVRAPDYDDWSTPSELGHAGLNGDILVWNPVLEDAFELSSMGIRVDADTLKHQLALTGDEDRLELEWHQALLRGEMPQTIGGGIGQSRLTMLLLQLPHYVQGRLNTF"
@@ -226,3 +234,66 @@ def test_import_alphaphos_does_not_touch_streams():
     )
     out = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=True)
     assert out.stdout.strip() == "True"
+
+
+# ---------------------------------------------------------------------------
+# Substrate rule: the Kinase Library's top-N by percentile rank
+# ---------------------------------------------------------------------------
+
+
+class TestSubstrateRule:
+    def test_default_is_the_published_top_n_per_pool(self):
+        assert PUBLISHED_RANK_THRESHOLDS == {"ser_thr": 15, "tyrosine": 8}
+        assert _pool_thresholds("percentile_rank", None, ("ser_thr", "tyrosine")) == {
+            "ser_thr": 15,
+            "tyrosine": 8,
+        }
+
+    def test_a_number_or_a_dict(self):
+        assert _pool_thresholds("percentile", 90, ("ser_thr", "tyrosine")) == {
+            "ser_thr": 90,
+            "tyrosine": 90,
+        }
+        per_pool = {"ser_thr": 20, "tyrosine": 10}
+        assert _pool_thresholds("percentile_rank", per_pool, ("tyrosine",)) == {"tyrosine": 10}
+
+    def test_refusals(self):
+        with pytest.raises(ValueError, match="kl_thresh is required"):
+            _pool_thresholds("percentile", None, ("ser_thr",))
+        with pytest.raises(ValueError, match="kl_method must be one of"):
+            _pool_thresholds("rank", None, ("ser_thr",))
+        with pytest.raises(ValueError, match="no value for kinase pool"):
+            _pool_thresholds("percentile_rank", {"ser_thr": 15}, ("ser_thr", "tyrosine"))
+        with pytest.raises(ValueError, match="kin_types must be"):
+            _pool_thresholds("percentile_rank", None, ("lipid",))
+
+    @pytest.mark.parametrize(
+        "function", ["kinase_mea", "kinase_enrichment_from_diffexp", "kinase_enrichment_binary"]
+    )
+    def test_every_wrapper_passes_the_pool_threshold(self, monkeypatch, function):
+        # Given a stand-in for kinase-library that records its calls
+        calls = []
+
+        class Library:
+            def __init__(self, **_kwargs):
+                pass
+
+            def _record(self, kin_type, kl_method, kl_thresh, **_kwargs):
+                calls.append((kin_type, kl_method, kl_thresh))
+                frame = pd.DataFrame({"NES": [0.0]}, index=["K"])
+                return SimpleNamespace(enrichment_results=frame, combined_enrichment_results=frame)
+
+            mea = kinase_enrichment = _record
+
+        fake = SimpleNamespace(RankedPhosData=Library, DiffPhosData=Library, EnrichmentData=Library)
+        monkeypatch.setattr(kinase_enrichment, "require_kinase_library", lambda _caller: fake)
+        keys = ["a", "b"]
+        seq = pd.Series({"a": "_AAVKRGT*S*ELLIQAA_", "b": "_PPRPAGT*Y*PRSLEER_"})
+        table = pd.DataFrame({"log2fc": [1.0, -1.0], "fdr": [0.01, 0.5]}, index=keys)
+        # When the wrapper runs with its defaults
+        if function == "kinase_enrichment_binary":
+            kinase_enrichment.kinase_enrichment_binary(["a"], keys, seq)
+        else:
+            getattr(kinase_enrichment, function)(table, seq)
+        # Then every pool gets its published top-N by percentile rank
+        assert calls == [("ser_thr", "percentile_rank", 15), ("tyrosine", "percentile_rank", 8)]

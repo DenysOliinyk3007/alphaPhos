@@ -170,7 +170,6 @@ class TestNullSplits:
             levels=None,
             max_splits=2,
             network=None,
-            n_permutations=10,
         )
         # When the null comparisons are run
         bench.run_null_splits(args)
@@ -189,3 +188,29 @@ class TestNullSplits:
             assert summary["n_tested_per_split"] > 50, name
         correlations = [row["block_correlation"] for row in result["splits"]]
         assert all(0.0 < c < 1.0 for c in correlations)
+
+
+class TestMeaNull:
+    def test_every_variant_on_one_table(self, bench):
+        # Given a result table and the motif windows of its sites
+        pytest.importorskip("kinase_library")
+        rng = np.random.default_rng(3)
+        aa = list("ACDEFGHIKLMNPQRSTVWY")
+        n = 300
+        keys = [f"P{i:05d}|G{i}|S{i + 1}|M1" for i in range(n)]
+        windows = pd.Series(
+            {
+                key: "_" + "".join(rng.choice(aa, 7)) + "*S*" + "".join(rng.choice(aa, 7)) + "_"
+                for key in keys
+            }
+        )
+        table = pd.DataFrame(
+            {"log2fc": rng.normal(size=n), "t_stat": rng.normal(size=n)}, index=keys
+        )
+        # When the MEA variants of the benchmark are run
+        tables = bench._mea_tables(table, windows, permutation_num=20, threads=1)
+        # Then each reports a p-value and an FDR per Ser/Thr kinase
+        assert set(tables) == {name for name, _ in bench.MEA_TESTS}
+        for name, res in tables.items():
+            assert len(res) > 100, name
+            assert res["p_value"].dropna().between(0, 1).all(), name
