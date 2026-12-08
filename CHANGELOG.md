@@ -8,6 +8,72 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 While in `0.x`, breaking API changes may appear in any MINOR bump (`0.1 → 0.2`).
 `1.0.0` will mark the first stable public API.
 
+## [0.25.3] - 2026-12-08
+
+One function for kinase activity, on alphaPhos's own scoring engine.
+decoupler is no longer a dependency.
+
+### Upgrade notes -- changes that alter results or break existing code
+
+- **`kinase_activity` takes the samples or a result table, and `null=`
+  chooses the reference of the score.**  `kinase_activity(adata,
+  condition_column=..., contrast=(treatment, control))` runs the differential
+  test and measures the null spread of every kinase score on relabelled
+  residuals (`null="relabel"`, the default for an `AnnData`).
+  `kinase_activity(table)` reads the score against the independent-sites t
+  reference (`null="independent"`, the only choice for a table, as before).
+  `null="independent"` on the samples gives exactly the table result.
+- **`kinase_activity_calibrated` is deprecated** and removed in 0.27.  It
+  warns (`DeprecationWarning`) and calls `kinase_activity(adata,
+  null="relabel", contrast=comparison, method="ulm", ...)`; results are
+  unchanged.
+- **`stat_col` defaults to `"t_stat"` for a result table too** (it was
+  `"log2fc"`).  The t-statistic weighs a site by its precision; the benchmark
+  in `docs/modules/enrichment/ksea.md` was run on it.  Pass
+  `stat_col="log2fc"` to keep the old scores, and for a table without a
+  `t_stat` column (e.g. PCA loadings).
+- **Table results are sorted by `p_value`** (then `kinase`), as the relabelled
+  results already were; they were sorted by `fdr`.
+- **Provenance**: `method`, `null`, `engine="alphaphos"` and `stat_col` are
+  recorded; `decoupler_version` and `seed` are gone from the table route.
+- **`fdr_method="bh"`** still works with a `DeprecationWarning` (BH is the only
+  method) and goes away in 0.27; any other value raises, as before.
+- **`[enrichment]` no longer installs `decoupler`.**  The extra keeps `gseapy`
+  and `omnipath`; `kinase_activity` itself needs neither (only the first
+  OmniPath fetch needs `omnipath`).
+
+### Added
+
+- **MLM with the relabelled null** (`kinase_activity(adata, method="mlm")`).
+  Kinases with identical substrate sets on the tested sites of the real
+  contrast are fitted as one and listed in
+  `provenance["identical_substrate_sets"]`; the relabelings use the same
+  groups.
+- `alphaphos.enrichment.ksea._scores`: ULM / MLM scores for a matrix of
+  contrasts (the real one and every relabelling at once), membership matrix,
+  multiplicity-variant collapse.
+
+### Validated
+
+- Scores against `decoupler` 2.3.1 (`dc.mt.ulm`, `dc.mt.mlm`): on the EGF HeLa
+  series with the OmniPath network (255 kinases, `log2fc` and `t_stat`) and on
+  synthetic networks with overlapping, signed and fractional weights, the scores
+  agree to a relative 1e-12; MLM p-values to 2e-14 (decoupler floors them at
+  2.2e-16); ULM Benjamini-Hochberg values to 6e-8 (decoupler returns only
+  adjusted p-values for ULM).  The kinases scored are the same.
+  `TestMatchesDecoupler` in `tests/unit/test_enrichment_ksea.py` repeats this
+  where decoupler is installed.  decoupler's source was not used: the models
+  were written from their published definition.
+- ULM against `scipy.stats.linregress` (1e-10) and MLM against a direct
+  least-squares fit (1e-9).
+
+### Fixed
+
+- `kinase_activity` fails no more on numpy 2.4+: the numba dependency came
+  with decoupler.
+- A test that checks the input `AnnData` is left untouched now passes on
+  anndata 0.13, which lists `X` as `layers[None]`.
+
 ## [0.25.2] - 2026-12-07
 
 One function for the differential test, on alphaPhos's own engine only.

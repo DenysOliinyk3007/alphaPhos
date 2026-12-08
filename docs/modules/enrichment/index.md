@@ -7,8 +7,8 @@ Given a per-site limma output (a `pd.DataFrame` from `ap.diff_exp` indexed by
 
 | Question | Submodule | Function |
 | --- | --- | --- |
-| Which **kinases** are (in)activated? (ranking) | [`ksea`](ksea.md) | [`kinase_activity`](ksea.md) |
-| Which kinases differ, **with p-values that hold**? | [`ksea`](ksea.md) | [`kinase_activity_calibrated`](ksea.md#kinase_activity_calibrated) (takes the `AnnData`, not a result table) |
+| Which **kinases** are (in)activated? (ranking) | [`ksea`](ksea.md) | [`kinase_activity`](ksea.md#kinase_activity) on a result table |
+| Which kinases differ, **with p-values that hold**? | [`ksea`](ksea.md) | [`kinase_activity`](ksea.md#the-relabelled-null) on the `AnnData` (`null="relabel"`, the default there) |
 | Which **pathways** are enriched among the significant hits? | [`pathway`](pathway.md) | [`pathway_enrichment`](pathway.md) |
 | Which **pathways** move coherently (no threshold)? | [`pathway_gsea`](pathway_gsea.md) | [`pathway_gsea`](pathway_gsea.md) |
 
@@ -49,8 +49,8 @@ the patients of one disease group of a tissue cohort; 46-115 comparisons):
 
 | Function | sets at p < 0.05 (nominal 5 %) | comparisons with a set at FDR 5 % |
 | --- | --- | --- |
-| `kinase_activity` (ULM) | 17 % | 74 % |
-| `kinase_activity_calibrated` | 4 % | 1 % |
+| `kinase_activity(null="independent")` (ULM) | 17 % | 74 % |
+| `kinase_activity(null="relabel")` (ULM) | 4 % | 1 % |
 | site-set `gsea` on kinase-substrate sets | 14-15 % | not measured (300 permutations cannot reach it) |
 | site-set `ora` on kinase-substrate sets | 5-7 % | 20-37 % |
 | `pathway_gsea` | 7 % | 67-70 % (gseapy's FDR q-value) |
@@ -67,7 +67,7 @@ positives that the differential test lets through.
 
 What follows from it:
 
-- Read the output of every function except `kinase_activity_calibrated` as a **ranking** of
+- Read the output of every function except `kinase_activity(null="relabel")` as a **ranking** of
   sets, and report it as such. The order is informative; "FDR < 0.05" is not evidence that
   a set differs.
 - A hit list defined by a threshold (`pathway_enrichment`, `ora`) is only as good as the
@@ -98,9 +98,10 @@ all other functions work on local files.
 
 ## Scientific basis (one line each)
 
-- **`ksea.kinase_activity`** wraps [`decoupler-py`](https://github.com/saezlab/decoupler-py)'s
-  ULM / MLM linear models (Badia-i-Mompel et al. 2022) against OmniPath or the curated
-  PTM functional DB.
+- **`ksea.kinase_activity`** computes the ULM / MLM linear models of Badia-i-Mompel et
+  al. 2022 (validated against `decoupler` 2.3.1) against OmniPath or the curated PTM
+  functional DB, with a null measured on relabelled residuals of your samples
+  (`null="relabel"`) or the independent-sites t reference (`null="independent"`).
 - **`pathway.pathway_enrichment`** wraps
   [`gseapy.enrichr`](https://gseapy.readthedocs.io/en/latest/introduction.html) (Fang et
   al. 2023) against Enrichr gene-set libraries with client-side custom background.
@@ -139,6 +140,7 @@ The enrichment stack is behind the `[enrichment]` optional extra:
 pip install "alphaphos[enrichment]"
 ```
 
-That pulls `gseapy>=1.1`, `decoupler>=2.0`, `omnipath>=1.0`. Without it,
-`kinase_activity`/`pathway_enrichment`/`pathway_gsea` raise `ImportError` on call and
-everything else in alphaPhos works.
+That pulls `gseapy>=1.1`, `omnipath>=1.0`. Without it, `pathway_enrichment` /
+`pathway_gsea` and the first OmniPath fetch raise `ImportError` on call;
+`kinase_activity` works with `network="ptm_db"`, your own network or a cached OmniPath
+network, and everything else in alphaPhos works.

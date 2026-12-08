@@ -25,7 +25,6 @@ SCRIPT = Path(__file__).resolve().parents[2] / "docs" / "benchmark" / "calibrati
 def bench():
     if not SCRIPT.exists():
         pytest.skip("docs/benchmark is not part of this installation")
-    pytest.importorskip("decoupler")  # the script imports the kinase test
     spec = importlib.util.spec_from_file_location("calibration_benchmark", SCRIPT)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
@@ -105,7 +104,7 @@ class TestSimulatedKinases:
             adata,
             network,
             condition_column="cond",
-            comparison=("case", "ctrl"),
+            contrast=("case", "ctrl"),
             n_permutations=10,
             seed=0,
         )

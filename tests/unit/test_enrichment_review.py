@@ -1,6 +1,6 @@
 """Regression tests from the 2026-09-13 review of :mod:`alphaphos.enrichment`.
 
-Everything here runs without gseapy / decoupler except the schema test for the
+Everything here runs without gseapy except the schema test for the
 Enrichr normaliser, which feeds the real gseapy 1.3.1 background-mode frame
 (no ``Overlap`` column) into the pure-pandas normaliser directly.
 """

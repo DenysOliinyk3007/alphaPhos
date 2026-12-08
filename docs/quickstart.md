@@ -42,13 +42,13 @@ To verify:
 
 ```python
 import alphaphos as ap
-print(ap.__version__)   # should print '0.25.2' or newer
+print(ap.__version__)   # should print '0.25.3' or newer
 ```
 
 **Optional extras** (skip for the quickstart; needed for deep-learning imputation, kinase enrichment, UMAP, and the QC dashboard):
 
 ```bash
-pip install -e ".[enrichment]"   # KSEA + pathway enrichment (decoupler, gseapy, omnipath)
+pip install -e ".[enrichment]"   # OmniPath network + pathway enrichment (gseapy, omnipath)
 pip install -e ".[dimred]"       # UMAP (adds umap-learn; t-SNE works without this)
 pip install -e ".[qc]"           # generate_dashboard() (bokeh + plotly + kaleido)
 pip install -e ".[pimms]"        # PIMMS deep imputers (torch + pimms-learn)

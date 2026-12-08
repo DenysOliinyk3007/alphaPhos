@@ -2,7 +2,7 @@
 
 **Python-native phosphoproteomics analysis toolkit for DIA workflows and large-cohort studies.** Empirically-derived defaults, scale-aware filtering and imputation, and full scanpy / AnnData interoperability.
 
-**Status:** alpha (v0.25.2). Core science modules (IO → collapse → filter → impute → DE → enrichment → dimred → signalome → figures) are populated and tested (1,600+ unit tests, CI green on Windows + Linux, Python 3.10–3.13). API is stable enough for real analyses but may still change in minor bumps. Send feedback: see [`docs/alpha-tester-guide.md`](docs/alpha-tester-guide.md).
+**Status:** alpha (v0.25.3). Core science modules (IO → collapse → filter → impute → DE → enrichment → dimred → signalome → figures) are populated and tested (1,600+ unit tests, CI green on Windows + Linux, Python 3.10–3.13). API is stable enough for real analyses but may still change in minor bumps. Send feedback: see [`docs/alpha-tester-guide.md`](docs/alpha-tester-guide.md).
 
 ## Start here
 
@@ -25,7 +25,7 @@ Optional extras (each gated at call time — install only what you need):
 | extra | pulls in | needed for |
 | --- | --- | --- |
 | `[stats]` | `inmoose`, `patsy` | `ap.batch_correct_combat` (ComBat); the differential tests need no extra |
-| `[enrichment]` | `decoupler`, `gseapy`, `omnipath` | KSEA, pathway ORA / GSEA |
+| `[enrichment]` | `gseapy`, `omnipath` | OmniPath network download, pathway ORA / GSEA (KSEA itself needs no extra) |
 | `[dimred]` | `umap-learn` | `ap.dimred.umap` (t-SNE works without) |
 | `[qc]` | `bokeh`, `plotly`, `kaleido` | `ap.generate_dashboard`, QC v2 panels |
 | `[viz]` | `plotly`, `kaleido` | `ap.viz` figures and static PDF / SVG export |
@@ -62,7 +62,7 @@ The full quickstart walks through filter → completeness → differential expre
 - **Imputation** — KNN, MAR/MNAR hybrid, PIMMS-DAE / VAE (Webel et al. 2024)
 - **Batch correction** — ComBat via `inmoose` (double-correct-guarded)
 - **Differential expression** — clean-room Smyth 2004 empirical-Bayes stack (`diff_exp`, `diff_exp_anova`) on the measured values, with on/off detection
-- **Enrichment** — KSEA (decoupler ULM / MLM), site-set ORA + GSEA, gene-level pathway ORA + GSEA
+- **Enrichment** — KSEA (ULM / MLM, with a null calibrated on your samples), site-set ORA + GSEA, gene-level pathway ORA + GSEA
 - **Kinase** — sequence-window annotation, Yaffe PSSM scoring
 - **Signalome** — module detection + kinase network (clean-room re-implementation of Kim et al. 2021)
 - **Dimensionality reduction** — PCA (standard / NIPALS / PPCA), t-SNE, UMAP; same shared API

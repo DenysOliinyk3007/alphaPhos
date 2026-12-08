@@ -1,48 +1,54 @@
-"""Classical kinase-activity inference via decoupler's linear-model methods.
+"""Kinase-activity inference: one function, two references for the score.
 
-Wraps ``decoupler-py`` (Badia-i-Mompel et al. 2022 *Bioinformatics
-Advances* 2:vbac016) to score per-kinase activity from a differential
-expression result and a kinase-substrate network.
+:func:`kinase_activity` scores a kinase by how consistently its substrate
+sites move in a contrast and tests the score against one of two null
+distributions, chosen with ``null=``:
 
-Default method is **ULM** (Univariate Linear Model): regresses the
-observed site-level statistic against each kinase's substrate-indicator
-vector; the slope's t-value is the activity score.  This is what
-decoupler and Saez-Rodriguez et al. established as the modern
-replacement for the classical Wiredja 2017 KSEA z-score -- essentially
-the same test framed as a linear model, numerically equivalent on
-typical phospho data.
+* ``null="relabel"`` (default when the samples are given) measures the null
+  spread of every kinase score on the data: the differential test is
+  repeated on relabelled model residuals, and the score is read against that
+  spread (see :mod:`alphaphos.enrichment.ksea.calibrated`).  Its p-values
+  hold when the substrates of a kinase are correlated, which they are.
+* ``null="independent"`` (the only choice for a result table) reads the score
+  against the t-distribution of a regression over independent sites.
 
-**MLM** (Multivariate Linear Model) additionally accounts for
-substrate sharing across kinases by fitting all kinases as covariates
-in one joint regression.  Useful when many kinases share substrates.
+**The score.**  ULM (default) regresses the site statistic on substrate
+membership one kinase at a time; the score is the t-value of the slope.  MLM
+fits all kinases in one regression, so a site shared by two kinases is
+credited to each only for its own part.  Both are the linear models of
+Badia-i-Mompel et al. 2022 (decoupler), computed by alphaPhos
+(:mod:`alphaphos.enrichment.ksea._scores`); ULM is the linear-model form of
+the KSEA z-score (Wiredja et al. 2017).
 
-Both methods return a nominal ``p_value`` and its Benjamini-Hochberg
-``fdr`` across the tested kinases.
-
-**How far to trust these p-values.**  ULM and MLM treat the sites as
+**How far to trust ``null="independent"``.**  It treats the sites as
 independent observations.  Substrates of one kinase are not: they rise and
-fall together between samples for reasons unrelated to the comparison
-(mean residual correlation 0.03-0.11 within the larger substrate sets of a
-patient tissue cohort), so the kinase score varies more than the model
-assumes.  On comparisons between randomly split patients of one disease
-group of that cohort -- where no kinase differs -- the ULM test gave
-p < 0.05 for 16 % of the kinases and at least one kinase at FDR < 0.05 in
-three of four comparisons.  Read the scores as a ranking; for p-values that
-hold, use :func:`alphaphos.enrichment.kinase_activity_calibrated`, which
-measures the null spread of every kinase score on the data.
+fall together between samples for reasons unrelated to the comparison (mean
+residual correlation 0.03-0.11 within the larger substrate sets of a patient
+tissue cohort), so the kinase score varies more than the model assumes.  On
+comparisons between randomly split patients of one disease group of that
+cohort -- where no kinase differs -- it gave p < 0.05 for 16 % of the
+kinases and at least one kinase at FDR < 0.05 in three of four comparisons.
+Read its scores as a ranking.
 """
 
 from __future__ import annotations
 
 import logging
+import warnings
 from pathlib import Path
-from typing import Literal
+from typing import TYPE_CHECKING, Literal
 
 import numpy as np
 import pandas as pd
 from scipy import stats
 
+from alphaphos.constants import LAYER_INTENSITY_LOG2
 from alphaphos.enrichment.db import site_id
+from alphaphos.enrichment.ksea._scores import (
+    collapse_variants,
+    membership_matrix,
+    score_kinases,
+)
 from alphaphos.enrichment.ksea.network import (
     fetch_omnipath_ks_network,
     load_ptm_ks_network,
@@ -50,106 +56,224 @@ from alphaphos.enrichment.ksea.network import (
 )
 from alphaphos.enrichment.matching import parse_alphaphos_key
 
+if TYPE_CHECKING:
+    import anndata as ad
+
 logger = logging.getLogger(__name__)
 
-
-_OBS_LABEL = "contrast"
+METHODS = ("ulm", "mlm")
+NULLS = ("relabel", "independent")
+# Arguments that describe the differential test or the relabelling: they need
+# the samples (an AnnData), not a result table.
+_SAMPLE_ONLY = ("condition_column", "contrast", "covariates", "block_column", "unit_column")
 
 
 def kinase_activity(
-    diff_exp_result: pd.DataFrame,
+    data: pd.DataFrame | ad.AnnData,
     *,
-    stat_col: str = "log2fc",
-    network: str | pd.DataFrame = "omnipath",
+    null: Literal["relabel", "independent"] | None = None,
     method: Literal["ulm", "mlm"] = "ulm",
+    stat_col: str = "t_stat",
+    network: str | pd.DataFrame = "omnipath",
     min_substrates: int = 5,
     organism: Literal["human", "mouse", "rat"] = "human",
-    fdr_method: str = "bh",
-    seed: int = 42,
     cache_path: str | Path | None = None,
     key_column: str | None = None,
+    condition_column: str | None = None,
+    contrast: tuple[str, str] | None = None,
+    covariates: list[str] | None = None,
+    block_column: str | None = None,
+    block_model: str = "fixed",
+    unit_column: str | None = None,
+    layer: str | None = LAYER_INTENSITY_LOG2,
+    advanced: dict | None = None,
+    missing: str = "observed",
+    min_obs_per_group: int = 2,
+    n_permutations: int = 100,
+    moderate: bool = False,
+    seed: int = 0,
+    fdr_method: str | None = None,
 ) -> pd.DataFrame:
-    """Kinase-activity inference via decoupler's linear-model methods.
+    """Score kinase activity in a contrast and test it.
 
     Parameters
     ----------
-    diff_exp_result
-        DataFrame from :func:`alphaphos.diff_exp` (indexed by
-        ``Protein|Gene|Site|Mult`` keys) or an already-canonicalised
-        DataFrame with ``Protein_AApos`` site IDs.  Auto-detected from
-        the index format.
-    stat_col
-        Column carrying the per-site statistic.  Typical values are
-        ``"log2fc"`` (signed effect size) or ``"t_stat"`` (moderated).
-    network
-        Kinase-substrate network source:
-
-        - ``"omnipath"`` (default) -- fetch via the ``omnipath`` package
-          for the given ``organism``.
-        - ``"ptm_db"`` -- our curated PTM functional-database network.
-        - A DataFrame -- caller-supplied; must have ``source`` and
-          ``target`` columns (weight defaults to 1.0 if missing).
+    data
+        Either the samples -- an AnnData (samples x sites, log2 intensities in
+        ``layer``), with ``condition_column`` and ``contrast`` -- or a result
+        table: one table of :func:`alphaphos.diff_exp`, or any table with a
+        signed per-site statistic (e.g. PCA loadings), indexed by
+        ``Protein|Gene|Site|Mult`` keys or ``Protein_AApos`` ids.
+    null
+        Reference distribution of the score.  ``"relabel"`` measures the null
+        spread of every kinase score on relabelled residuals of the samples;
+        ``"independent"`` assumes independent sites (too optimistic on real
+        data: read it as a ranking).  Default: ``"relabel"`` for an AnnData,
+        ``"independent"`` for a table (the only possible choice).
     method
-        ``"ulm"`` (default) -- univariate linear model per kinase.
-        ``"mlm"`` -- multivariate linear model with joint fit across
-        kinases (accounts for substrate sharing).
+        ``"ulm"`` (default): one regression per kinase.  ``"mlm"``: all
+        kinases in one regression (kinases with identical substrate sets are
+        fitted as one; a set that is a combination of others raises).
+    stat_col
+        Site statistic regressed on substrate membership.  ``"t_stat"``
+        (default) weighs a site by its precision; ``"log2fc"`` is the effect
+        size.  Any column of a table.
+    network
+        ``"omnipath"`` (default; fetched on first use and cached -- only the
+        organism is sent), ``"ptm_db"``, or a DataFrame with ``source`` and
+        ``target`` columns (``weight`` defaults to 1).
     min_substrates
-        Minimum number of the kinase's substrates that must be present
-        in ``diff_exp_result``.  Default 5 (decoupler convention).
-    organism
-        Passed to OmniPath when ``network="omnipath"``.
-    fdr_method
-        Currently only ``"bh"`` is supported (decoupler applies BH
-        internally).  Documented for API forward-compatibility.
-    seed
-        Unused -- ULM / MLM are deterministic closed-form fits.  Kept for
-        backward compatibility and recorded in provenance.
-    cache_path
-        OmniPath fetch cache location (parquet).
+        Minimum number of tested substrates of a kinase (default 5).
+    organism, cache_path
+        For the OmniPath fetch.
     key_column
-        If ``diff_exp_result`` carries site IDs in a column rather than
-        the index, pass its name here.
+        Table only: the column with the site keys, if they are not the index.
+    condition_column, contrast, covariates, block_column, block_model, layer, advanced, missing, min_obs_per_group
+        AnnData only: the differential test, as in :func:`alphaphos.diff_exp`;
+        ``contrast`` is one ``(treatment, control)`` pair and only the samples
+        of these two levels are used.
+    unit_column, n_permutations, moderate, seed
+        ``null="relabel"`` only; see
+        :mod:`alphaphos.enrichment.ksea.calibrated`.  ``unit_column`` names
+        the independent units (patients, animals) whose labels move together
+        (default: ``block_column``); ``n_permutations`` relabelings (default
+        100); ``moderate=True`` shrinks the null variances towards their trend
+        against substrate-set size; ``seed`` chooses the relabelings.
+    fdr_method
+        Deprecated; Benjamini-Hochberg is always used.
 
     Returns
     -------
-    pandas.DataFrame with a ``kinase`` column and:
+    pandas.DataFrame, one row per kinase, sorted by ``p_value``:
 
-    - ``score`` -- signed activity (the ULM / MLM t-value; positive =
-      activated, negative = inhibited)
-    - ``p_value`` -- nominal two-sided p of the score.  It assumes
-      independent sites and is too small on real data (see the module
-      notes).
-    - ``fdr`` -- Benjamini-Hochberg over the kinases of this run
-    - ``n_substrates`` -- substrates observed in ``diff_exp_result``
-    - ``direction`` -- ``"up"`` if score >= 0 else ``"down"``
+    - ``kinase``, ``score`` (the ULM / MLM t-value; positive = activated),
+      ``p_value``, ``fdr`` (Benjamini-Hochberg over the kinases of the call),
+      ``n_substrates`` (tested substrates), ``direction`` (``"up"`` /
+      ``"down"``);
+    - with ``null="relabel"`` also ``null_sd``, ``null_sd_moderated``,
+      ``score_calibrated``, ``df``, ``p_value_naive``, ``fdr_naive`` and
+      ``n_null`` (see :mod:`alphaphos.enrichment.ksea.calibrated`).
 
-    Rows of ``diff_exp_result`` without a statistic (sites that were not
-    tested) are left out; the universe is the tested sites.
+    ``.attrs["provenance"]`` records the method, the null, the network, the
+    numbers of sites and kinases, the groups of kinases MLM fitted as one
+    (``identical_substrate_sets``) and, for an AnnData, the test.
 
-    Kinases whose substrate sets are identical among the tested sites cannot
-    be told apart.  ULM gives them the same score.  MLM cannot be fitted
-    with both in the model, so one of them is fitted and the result is
-    reported for each; ``.attrs["provenance"]["identical_substrate_sets"]``
-    lists the groups.
-
-    ``result.attrs["provenance"]`` records method, network source,
-    seed, decoupler version, the number of sites that entered
-    (``n_sites_tested``, ``n_sites_used`` after merging multiplicity
-    variants), n_kinases_tested.
+    Raises
+    ------
+    ValueError
+        For arguments that do not fit the input (sample arguments with a
+        table, ``null="relabel"`` with a table), no overlap with the network,
+        or no kinase with ``min_substrates`` tested substrates.
+    RuntimeError
+        ``method="mlm"`` when a substrate set is a combination of others.
     """
-    if method not in ("ulm", "mlm"):
+    if method not in METHODS:
         raise ValueError(f"method must be 'ulm' or 'mlm', got {method!r}")
-    if fdr_method != "bh":
-        raise ValueError(
-            f"fdr_method must be 'bh' (decoupler applies BH internally), got {fdr_method!r}"
+    if null is not None and null not in NULLS:
+        raise ValueError(f"null must be 'relabel', 'independent' or None; got {null!r}")
+    if fdr_method is not None:
+        if fdr_method != "bh":
+            raise ValueError(
+                f"fdr_method must be 'bh' (the only one supported); got {fdr_method!r}"
+            )
+        warnings.warn(
+            "kinase_activity(fdr_method=...) is deprecated and has no effect: Benjamini-Hochberg "
+            "is always used. The argument will be removed in alphaPhos 0.27.",
+            DeprecationWarning,
+            stacklevel=2,
         )
+    if isinstance(min_substrates, bool) or not isinstance(min_substrates, (int, np.integer)):
+        raise ValueError(f"min_substrates must be an integer >= 1; got {min_substrates!r}")
+    if min_substrates < 1:
+        raise ValueError(f"min_substrates must be an integer >= 1; got {min_substrates!r}")
 
-    import decoupler as dc
+    if isinstance(data, pd.DataFrame):
+        given = [
+            name
+            for name, value in zip(
+                _SAMPLE_ONLY,
+                (condition_column, contrast, covariates, block_column, unit_column),
+                strict=True,
+            )
+            if value is not None
+        ]
+        if moderate:
+            given.append("moderate")
+        if given or null == "relabel":
+            reason = (
+                "null='relabel' measures the null spread on the samples"
+                if null == "relabel"
+                else f"{', '.join(given)} describe(s) the differential test"
+            )
+            raise ValueError(
+                f"kinase_activity got a result table, but {reason}: pass the AnnData with "
+                "condition_column= and contrast=, or leave these arguments out (a table "
+                "allows null='independent' only)."
+            )
+        net = _resolve_network(network, organism=organism, cache_path=cache_path)
+        result, provenance = _score_table(
+            data,
+            stat_col=stat_col,
+            key_column=key_column,
+            net=net,
+            method=method,
+            min_substrates=min_substrates,
+        )
+        provenance.update(_network_provenance(network, organism))
+        result.attrs["provenance"] = provenance
+        return result
 
-    net = _resolve_network(network, organism=organism, cache_path=cache_path)
+    if not (hasattr(data, "obs") and hasattr(data, "var_names")):
+        raise TypeError(
+            f"data must be an AnnData (the samples) or a pandas DataFrame (a result table); "
+            f"got {type(data).__name__}"
+        )
+    if key_column is not None:
+        raise ValueError("key_column applies to a result table; an AnnData uses its var_names.")
+    from alphaphos.enrichment.ksea.calibrated import kinase_activity_from_samples
 
-    if stat_col not in diff_exp_result.columns:
-        if "F" in diff_exp_result.columns:
+    return kinase_activity_from_samples(
+        data,
+        null=null or "relabel",
+        method=method,
+        stat_col=stat_col,
+        network=network,
+        min_substrates=min_substrates,
+        organism=organism,
+        cache_path=cache_path,
+        condition_column=condition_column,
+        contrast=contrast,
+        covariates=covariates,
+        block_column=block_column,
+        block_model=block_model,
+        unit_column=unit_column,
+        layer=layer,
+        advanced=advanced,
+        missing=missing,
+        min_obs_per_group=min_obs_per_group,
+        n_permutations=n_permutations,
+        moderate=moderate,
+        seed=seed,
+    )
+
+
+# ---------------------------------------------------------------------------
+# A result table (null="independent")
+# ---------------------------------------------------------------------------
+
+
+def _score_table(
+    table: pd.DataFrame,
+    *,
+    stat_col: str,
+    key_column: str | None,
+    net: pd.DataFrame,
+    method: str,
+    min_substrates: int,
+) -> tuple[pd.DataFrame, dict]:
+    """Score the kinases on one table and test them against independent sites."""
+    if stat_col not in table.columns:
+        if "F" in table.columns:
             raise ValueError(
                 f"stat_col={stat_col!r} not in diff_exp_result columns, but "
                 "an 'F' column is present -- this looks like diff_exp_anova "
@@ -161,141 +285,106 @@ def kinase_activity(
             )
         raise ValueError(
             f"stat_col={stat_col!r} not in diff_exp_result columns "
-            f"(available: {list(diff_exp_result.columns)})"
+            f"(available: {list(table.columns)})"
         )
-
-    if key_column is not None:
-        site_series = diff_exp_result[key_column]
-        stat_series = diff_exp_result[stat_col]
-    else:
-        site_series = pd.Series(diff_exp_result.index, index=diff_exp_result.index)
-        stat_series = diff_exp_result[stat_col]
-
-    canonical, n_input, n_matched = _canonicalise_site_ids(site_series)
+    # Positional index: the table's own index may repeat a label.
+    keys = (table[key_column] if key_column is not None else pd.Series(table.index)).reset_index(
+        drop=True
+    )
+    canonical, n_input, n_matched = _canonicalise_site_ids(keys)
     if canonical.empty:
         raise ValueError(
             "No site IDs could be canonicalised to OmniPath format "
             f"({n_input} inputs). Are these alphaPhos keys or "
             "Protein_AApos IDs?"
         )
-    stat_aligned = stat_series.reindex(canonical.index).dropna()
-    canonical = canonical.loc[stat_aligned.index]
-    n_tested = len(stat_aligned)
+    statistic = pd.to_numeric(table[stat_col], errors="coerce").to_numpy(dtype=float)
+    position = np.full(len(table), -1, dtype=np.int64)
+    site_ids, matched = np.unique(canonical.to_numpy().astype(str), return_inverse=True)
+    position[canonical.index.to_numpy()] = matched
+    tested_keys = np.isfinite(statistic) & (position >= 0)
+    n_tested = int(tested_keys.sum())
     if n_tested == 0:
         raise ValueError(
             f"Column {stat_col!r} holds no finite value for any site with a usable id: "
             "nothing was tested."
         )
-
-    # decoupler's ULM/MLM want a (n_observations, n_features) matrix.
-    # For a single contrast we build a 1-row matrix.
-    data = pd.DataFrame(
-        [stat_aligned.to_numpy()],
-        index=[_OBS_LABEL],
-        columns=canonical.to_numpy(),
-    ).astype(float)
-    # Drop duplicate columns (same site_id reached via two alphaphos keys —
-    # multiplicity variants). Keep the largest-magnitude stat.
-    if data.columns.duplicated().any():
-        data = _dedup_columns_by_abs_max(data)
-
-    overlap = set(net["target"]) & set(data.columns)
-    if not overlap:
+    values = collapse_variants(
+        np.where(tested_keys, statistic, np.nan)[None, :], position, len(site_ids)
+    )
+    used = np.isfinite(values[0])
+    site_ids, values = site_ids[used], values[:, used]
+    membership, kinases = membership_matrix(net, site_ids)
+    if membership.nnz == 0:
         raise ValueError(
             f"No overlap between {n_matched} matched site IDs and "
             f"network targets ({net['target'].nunique()} targets in "
             f"the network). Check that the network uses the same site-ID format."
         )
+    result = score_kinases(
+        values, membership, kinases, method=method, min_substrates=min_substrates
+    )
+    table_out = independent_table(
+        result.kinases, result.scores[0], result.df[0], result.n_substrates[0]
+    )
+    n_overlap = int(np.asarray((membership != 0).sum(axis=1)).ravel().astype(bool).sum())
     logger.info(
-        "kinase_activity(%s): %d/%d input sites canonical, %d overlap network, "
-        "%d unique network kinases",
+        "kinase_activity(%s): %d/%d input sites canonical, %d tested, %d in the network, "
+        "%d kinases scored",
         method,
         n_matched,
         n_input,
-        len(overlap),
-        net["source"].nunique(),
+        int(used.sum()),
+        n_overlap,
+        len(table_out),
     )
-
-    fn = dc.mt.ulm if method == "ulm" else dc.mt.mlm
-    fit_net, identical = net, {}
-    if method == "mlm":
-        # Two kinases with the same substrates among the tested sites make the
-        # joint regression singular (or, when it survives numerically, give
-        # both an absurd score).  Fit one per group and report it for all.
-        fit_net, identical = _collapse_identical_sets(net, present=set(data.columns))
-        _refuse_collinear_kinases(fit_net, sites=list(data.columns), min_substrates=min_substrates)
-    try:
-        score_df, padj_df = fn(data=data, net=fit_net, tmin=min_substrates, verbose=False)
-    except np.linalg.LinAlgError as exc:
-        # MLM fails on rank-deficient designs -- happens when the network has
-        # many overlapping-substrate kinases (typical of OmniPath).  ULM has
-        # no such constraint.
-        raise RuntimeError(
-            f"decoupler {method.upper()} raised LinAlgError: {exc}. This usually "
-            "means the kinase-substrate design matrix is rank-deficient (many "
-            "kinases share substrates). Options: switch to method='ulm' (recommended), "
-            "or use a smaller / higher-confidence network (e.g. "
-            "load_ptm_ks_network(min_curation_confidence='high') or "
-            "fetch_omnipath_ks_network(min_n_sources=3))."
-        ) from exc
-
-    # Reshape to per-kinase output
-    score = score_df.iloc[0].astype(float)
-    if method == "ulm":
-        # decoupler returns BH-adjusted values only for ULM.  The nominal p is
-        # that of the slope's t-value in a regression over all sites.
-        p_value = pd.Series(
-            2.0 * stats.t.sf(np.abs(score.to_numpy()), data.shape[1] - 2), index=score.index
-        )
-    else:
-        # ... and unadjusted values only for MLM (it used to be passed on as "fdr").
-        p_value = padj_df.iloc[0].astype(float)
-    fdr = pd.Series(np.nan, index=score.index)
-    finite = p_value.notna().to_numpy()
-    if finite.any():
-        fdr[finite] = stats.false_discovery_control(p_value[finite].to_numpy(), method="bh")
-    result = pd.DataFrame({"score": score, "p_value": p_value, "fdr": fdr})
-    if identical:
-        # Every member of a group of indistinguishable kinases gets the fit of
-        # its representative; BH above counted the group once.
-        extra = [
-            result.loc[[representative]].rename(index={representative: member})
-            for representative, members in identical.items()
-            if representative in result.index
-            for member in members[1:]
-        ]
-        if extra:
-            result = pd.concat([result, *extra])
-    result.index.name = "kinase"
-
-    substrates_by_kinase = _substrates_per_kinase(net, present=set(data.columns))
-    result["n_substrates"] = result.index.to_series().map(
-        lambda k: len(substrates_by_kinase.get(k, ()))
-    )
-    result["direction"] = result["score"].apply(lambda s: "up" if s >= 0 else "down")
-    result = result.sort_values("fdr").reset_index()
-
-    network_label = network if isinstance(network, str) else "user_supplied"
-    result.attrs["provenance"] = {
+    provenance = {
         "method": method,
-        "network": network_label,
-        "organism": organism if network_label == "omnipath" else None,
-        "min_substrates": min_substrates,
-        "n_input_sites": n_input,
-        "n_canonicalised_sites": n_matched,
+        "null": "independent",
+        "engine": "alphaphos",
+        "stat_col": stat_col,
+        "min_substrates": int(min_substrates),
+        "n_input_sites": int(n_input),
+        "n_canonicalised_sites": int(n_matched),
         "n_sites_tested": n_tested,
-        "n_sites_used": int(data.shape[1]),
-        "n_overlap_with_network": len(overlap),
-        "n_kinases_tested": len(result),
-        "identical_substrate_sets": [members for members in identical.values() if len(members) > 1],
-        "seed": seed,
-        "decoupler_version": getattr(dc, "__version__", None),
+        "n_sites_used": int(used.sum()),
+        "n_overlap_with_network": n_overlap,
+        "n_kinases_tested": len(table_out),
+        "identical_substrate_sets": result.identical,
     }
-    return result
+    return table_out, provenance
+
+
+def independent_table(
+    kinases: np.ndarray, score: np.ndarray, df: float, n_substrates: np.ndarray
+) -> pd.DataFrame:
+    """Kinase table of the score read against independent sites."""
+    with np.errstate(invalid="ignore"):
+        p_value = 2.0 * stats.t.sf(np.abs(score), df) if df > 0 else np.full(score.shape, np.nan)
+    fdr = np.full(score.shape, np.nan)
+    finite = np.isfinite(p_value)
+    if finite.any():
+        fdr[finite] = stats.false_discovery_control(p_value[finite], method="bh")
+    result = pd.DataFrame(
+        {
+            "kinase": np.asarray(kinases, dtype=object),
+            "score": score,
+            "p_value": p_value,
+            "fdr": fdr,
+            "n_substrates": np.asarray(n_substrates).astype(int),
+            "direction": np.where(score >= 0, "up", "down"),
+        }
+    )
+    return result.sort_values(["p_value", "kinase"], kind="stable").reset_index(drop=True)
+
+
+def _network_provenance(network: str | pd.DataFrame, organism: str) -> dict:
+    label = network if isinstance(network, str) else "user_supplied"
+    return {"network": label, "organism": organism if label == "omnipath" else None}
 
 
 # ---------------------------------------------------------------------------
-# Internals
+# Internals shared with the calibrated null
 # ---------------------------------------------------------------------------
 
 
@@ -342,8 +431,8 @@ def _canonicalise_site_ids(
     n_input, n_matched).
     """
     n_input = len(site_series)
-    if n_input == 0:
-        return pd.Series(dtype=str), 0, 0
+    if n_input == 0 or site_series.notna().sum() == 0:
+        return pd.Series(dtype=str), n_input, 0
 
     sample = str(site_series.dropna().iloc[0])
     if "|" in sample:
@@ -361,96 +450,3 @@ def _canonicalise_site_ids(
 
     n_matched = len(canonical)
     return canonical, n_input, n_matched
-
-
-def _dedup_columns_by_abs_max(data: pd.DataFrame) -> pd.DataFrame:
-    """Collapse duplicate columns by keeping the entry with maximum |value|.
-
-    Occurs when several alphaphos keys (multiplicity variants) canonicalise
-    to the same ``Protein_AApos`` site ID.  Keeping the strongest signal
-    per site is the defensible choice; averaging would silently mute
-    genuine biology.
-    """
-    row = data.iloc[0]
-    abs_max_per_col: dict[str, float] = {}
-    for col, val in zip(data.columns, row.to_numpy(), strict=True):
-        prior = abs_max_per_col.get(col)
-        if prior is None or abs(val) > abs(prior):
-            abs_max_per_col[col] = val
-    return pd.DataFrame(
-        [list(abs_max_per_col.values())],
-        index=data.index,
-        columns=list(abs_max_per_col.keys()),
-    ).astype(float)
-
-
-def _collapse_identical_sets(
-    net: pd.DataFrame, *, present: set[str]
-) -> tuple[pd.DataFrame, dict[str, list[str]]]:
-    """Keep one kinase of every group with identical substrates (and weights).
-
-    Returns the reduced network and ``{representative: [members...]}``, the
-    representative first; kinases that are alone map to themselves.
-    """
-    scoped = net.loc[net["target"].isin(present)]
-    weights = scoped["weight"] if "weight" in scoped.columns else pd.Series(1.0, scoped.index)
-    signature: dict[str, set[tuple[str, float]]] = {}
-    for source, target, weight in zip(scoped["source"], scoped["target"], weights, strict=True):
-        signature.setdefault(str(source), set()).add((str(target), float(weight)))
-    groups: dict[frozenset, list[str]] = {}
-    for source in sorted(signature):
-        groups.setdefault(frozenset(signature[source]), []).append(source)
-    identical = {members[0]: members for members in groups.values()}
-    dropped = {m for members in identical.values() for m in members[1:]}
-    if not dropped:
-        return net, identical
-    logger.info(
-        "kinase_activity(mlm): %d kinase(s) share their tested substrates with another one "
-        "and are fitted as one (%s).",
-        len(dropped),
-        "; ".join("/".join(m) for m in identical.values() if len(m) > 1),
-    )
-    return net.loc[~net["source"].astype(str).isin(dropped)], identical
-
-
-def _refuse_collinear_kinases(net: pd.DataFrame, *, sites: list[str], min_substrates: int) -> None:
-    """Raise if the joint (MLM) regression cannot separate the kinases.
-
-    Identical substrate sets are merged before this check; what remains is a
-    set that is a combination of others (C = A + B).  decoupler then either
-    fails inside the solver or returns scores of 1e5; neither is a result.
-    """
-    position = {site: i for i, site in enumerate(sites)}
-    scoped = net.loc[net["target"].isin(position)]
-    counts = scoped.groupby("source")["target"].nunique()
-    kinases = sorted(str(k) for k in counts.index[counts >= min_substrates])
-    if len(kinases) < 2:
-        return
-    column = {kinase: j for j, kinase in enumerate(kinases)}
-    design = np.zeros((len(sites), len(kinases) + 1))
-    design[:, -1] = 1.0  # intercept
-    weights = scoped["weight"] if "weight" in scoped.columns else pd.Series(1.0, scoped.index)
-    for source, target, weight in zip(scoped["source"], scoped["target"], weights, strict=True):
-        j = column.get(str(source))
-        if j is not None:
-            design[position[str(target)], j] = float(weight)
-    rank = int(np.linalg.matrix_rank(design))
-    if rank < design.shape[1]:
-        raise RuntimeError(
-            f"kinase_activity(mlm): the substrate sets of the {len(kinases)} kinases are "
-            f"linearly dependent (rank {rank} of {design.shape[1]}): at least one kinase's "
-            "substrates are a combination of other kinases' substrates, so a joint regression "
-            "cannot tell them apart. Options: switch to method='ulm' (recommended), raise "
-            "min_substrates, or use a smaller / higher-confidence network (e.g. "
-            "load_ptm_ks_network(min_curation_confidence='high') or "
-            "fetch_omnipath_ks_network(min_n_sources=3))."
-        )
-
-
-def _substrates_per_kinase(net: pd.DataFrame, *, present: set[str]) -> dict[str, set[str]]:
-    """Group the network by kinase, restricted to substrates in `present`."""
-    scoped = net.loc[net["target"].isin(present), ["source", "target"]]
-    out: dict[str, set[str]] = {}
-    for src, tgt in zip(scoped["source"], scoped["target"], strict=True):
-        out.setdefault(str(src), set()).add(str(tgt))
-    return out

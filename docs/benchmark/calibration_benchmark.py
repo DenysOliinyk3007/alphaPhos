@@ -53,7 +53,7 @@ import pandas as pd
 from scipy import stats
 
 import alphaphos as ap
-from alphaphos.enrichment import kinase_activity_calibrated
+from alphaphos.enrichment import kinase_activity
 from alphaphos.stats.linear_model_observed import (
     fit_contrasts_observed,
     fit_prior_observed,
@@ -275,10 +275,12 @@ KINASE_TESTS = (
 
 
 def _kinase_tables(a, net, **kw) -> dict[str, pd.DataFrame]:
-    default = kinase_activity_calibrated(a, network=net, **kw)
+    default = kinase_activity(a, null="relabel", network=net, **kw)
     return {
         "calibrated": default,
-        "calibrated_moderated": kinase_activity_calibrated(a, network=net, moderate=True, **kw),
+        "calibrated_moderated": kinase_activity(
+            a, null="relabel", network=net, moderate=True, **kw
+        ),
         "plain": default,
     }
 
@@ -296,7 +298,7 @@ def run_kinase_sim(
     for seed in range(n_reps):
         kw = {
             "condition_column": "cond",
-            "comparison": ("case", "ctrl"),
+            "contrast": ("case", "ctrl"),
             "n_permutations": n_permutations,
             "seed": seed,
         }
@@ -447,7 +449,7 @@ def run_null_splits(args: argparse.Namespace) -> None:
             if network is not None:
                 kinase_kw = {
                     "condition_column": "pseudo",
-                    "comparison": ("b", "a"),
+                    "contrast": ("b", "a"),
                     "covariates": covariates,
                     "unit_column": args.unit_column,
                     "n_permutations": args.n_permutations,
