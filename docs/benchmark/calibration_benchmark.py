@@ -1,4 +1,4 @@
-r"""Calibration of the differential tests and of the kinase tests.
+r"""Calibration of the differential tests and of the kinase test.
 
 The calibration numbers in ``docs/modules/stats/index.md``,
 ``docs/modules/enrichment/ksea.md`` and ``docs/design/assessment_2026-12.md``
@@ -9,7 +9,8 @@ come from this script.  Three experiments::
     #    sites.  Every scenario, 10 repetitions each:
     python docs/benchmark/calibration_benchmark.py de-sim out.json
 
-    # 2. Kinase tests on simulated correlated substrate sets, one design per call:
+    # 2. The kinase test (ULM, t-test of the score) on simulated correlated
+    #    substrate sets, one design per call:
     python docs/benchmark/calibration_benchmark.py kinase-sim n4.json \
         --n-per-group 4 --effect 0.8 --repetitions 100
     python docs/benchmark/calibration_benchmark.py kinase-sim n6.json \
@@ -23,10 +24,10 @@ come from this script.  Three experiments::
     #    Differential tests, 12 splits per level:
     python docs/benchmark/calibration_benchmark.py null-splits cohort.h5ad out.json \
         --group-column disease --unit-column patient --covariate region
-    #    The kinase tests as well, on every split and with every distinct relabeling:
+    #    The kinase test as well, on every split:
     python docs/benchmark/calibration_benchmark.py null-splits cohort.h5ad out.json \
         --group-column disease --unit-column patient --covariate region \
-        --max-splits 1000 --n-permutations 1000 --network ks_network.parquet
+        --max-splits 1000 --network ks_network.parquet
 
 ``null-splits`` reads local files and makes no network request.  ``--network``
 is a parquet with ``source`` / ``target`` / ``weight`` columns, for example a
@@ -35,7 +36,7 @@ cached OmniPath table.
 Seeds are fixed: a rerun on the same installation gives the same numbers.  Run
 times on a laptop: ``de-sim`` about 40 minutes, ``kinase-sim`` 5 to 15 minutes
 per design, ``null-splits`` about 10 seconds per split for the differential
-tests and 10 more with the kinase tests.
+tests and a second more with the kinase test.
 """
 
 from __future__ import annotations
@@ -267,44 +268,29 @@ def simulate_kinases(
     return a, pd.DataFrame({"source": src, "target": tgt, "weight": 1.0})
 
 
-KINASE_TESTS = (
-    ("calibrated", "p_value", "fdr"),
-    ("calibrated_moderated", "p_value", "fdr"),
-    ("plain", "p_value_naive", "fdr_naive"),
-)
+KINASE_TESTS = (("plain", "p_value", "fdr"),)
 
 
-def _kinase_tables(a, net, **kw) -> dict[str, pd.DataFrame]:
-    default = kinase_activity(a, null="relabel", network=net, **kw)
-    return {
-        "calibrated": default,
-        "calibrated_moderated": kinase_activity(
-            a, null="relabel", network=net, moderate=True, **kw
-        ),
-        "plain": default,
-    }
+def _kinase_tables(
+    a, net, *, condition_column: str, contrast: tuple[str, str], covariates=None
+) -> dict[str, pd.DataFrame]:
+    """The kinase test of alphaPhos: ULM on the t-statistics of one contrast."""
+    result = ap.diff_exp(
+        a, condition_column=condition_column, contrasts=contrast, covariates=covariates
+    )
+    return {"plain": kinase_activity(result, network=net)}
 
 
-def run_kinase_sim(
-    out_path: str, n_per_group: int, effect: float, n_reps: int, n_permutations: int
-) -> None:
+def run_kinase_sim(out_path: str, n_per_group: int, effect: float, n_reps: int) -> None:
     t0 = time.time()
     n_true = 5
     p_null = {name: [] for name, _, _ in KINASE_TESTS}
     any_hit = dict.fromkeys(p_null, 0)
     fdp = {name: [] for name in p_null}
     tpr = {name: [] for name in p_null}
-    dfs, needed = [], []
     for seed in range(n_reps):
-        kw = {
-            "condition_column": "cond",
-            "contrast": ("case", "ctrl"),
-            "n_permutations": n_permutations,
-            "seed": seed,
-        }
+        kw = {"condition_column": "cond", "contrast": ("case", "ctrl")}
         tables = _kinase_tables(*simulate_kinases(seed, n_per_group=n_per_group), **kw)
-        dfs.append(float(tables["calibrated"]["df"].median()))
-        needed.append(tables["calibrated"].attrs["provenance"]["score_needed_for_fdr_0.05"])
         for name, p_col, q_col in KINASE_TESTS:
             p_null[name].append(tables[name][p_col].to_numpy())
             any_hit[name] += int((tables[name][q_col] < 0.05).any())
@@ -322,9 +308,6 @@ def run_kinase_sim(
         "n_per_group": n_per_group,
         "effect": effect,
         "repetitions": n_reps,
-        "n_permutations": n_permutations,
-        "df_median": float(np.median(dfs)),
-        "score_needed_median": float(np.median(needed)),
         "wall_s": round(time.time() - t0, 1),
     }
     for name in p_null:
@@ -451,8 +434,6 @@ def run_null_splits(args: argparse.Namespace) -> None:
                     "condition_column": "pseudo",
                     "contrast": ("b", "a"),
                     "covariates": covariates,
-                    "unit_column": args.unit_column,
-                    "n_permutations": args.n_permutations,
                 }
                 for name, table in _kinase_tables(sub, network, **kinase_kw).items():
                     p_col, q_col = next((p, q) for n, p, q in KINASE_TESTS if n == name)
@@ -500,7 +481,6 @@ def main() -> None:
     kin.add_argument("--n-per-group", type=int, default=6)
     kin.add_argument("--effect", type=float, default=0.6)
     kin.add_argument("--repetitions", type=int, default=60)
-    kin.add_argument("--n-permutations", type=int, default=100)
 
     real = commands.add_parser("null-splits", help="null comparisons in a real cohort")
     real.add_argument("h5ad")
@@ -511,7 +491,6 @@ def main() -> None:
     real.add_argument("--levels", nargs="*", help="levels to split, in this order (default: all)")
     real.add_argument("--max-splits", type=int, default=12, help="per level")
     real.add_argument("--network", help="parquet with source / target / weight columns")
-    real.add_argument("--n-permutations", type=int, default=100)
 
     args = parser.parse_args()
     warnings.filterwarnings("ignore")
@@ -519,9 +498,7 @@ def main() -> None:
     if args.command == "de-sim":
         run_de_sim(args.out, args.repetitions, args.scenarios)
     elif args.command == "kinase-sim":
-        run_kinase_sim(
-            args.out, args.n_per_group, args.effect, args.repetitions, args.n_permutations
-        )
+        run_kinase_sim(args.out, args.n_per_group, args.effect, args.repetitions)
     else:
         run_null_splits(args)
 

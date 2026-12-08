@@ -4,6 +4,11 @@ What was examined, what was found, what was changed as a result, and what the li
 suggests doing next. Everything listed under "implemented" was released as 0.25.1 and is in
 `CHANGELOG.md` under that version.
 
+**Update (0.25.4).** The calibrated kinase test described here (`kinase_activity_calibrated`,
+later `kinase_activity(null="relabel")`) was removed in 0.25.4: alphaPhos keeps decoupler's
+ULM / MLM test only, and reads its scores as a ranking. The measurements below are kept as a
+record.
+
 **How to read the evidence tags.** *Measured* = a number produced here, by a script, on
 simulated data or on local data (aggregate numbers only; no data left the machine).
 *Literature* = taken from a publication. The literature research used open web search and

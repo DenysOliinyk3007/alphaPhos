@@ -95,20 +95,15 @@ class TestSimulatedSites:
 
 
 class TestSimulatedKinases:
-    def test_three_tests_per_data_set(self, bench):
+    def test_the_kinase_test_per_data_set(self, bench):
         # Given a small experiment with correlated substrate sets
         adata, network = bench.simulate_kinases(0, n_per_group=4, n_sites=700, n_kinases=8)
         assert set(network.columns) == {"source", "target", "weight"}
-        # When the kinase tests of the benchmark are run
+        # When the kinase test of the benchmark is run
         tables = bench._kinase_tables(
-            adata,
-            network,
-            condition_column="cond",
-            contrast=("case", "ctrl"),
-            n_permutations=10,
-            seed=0,
+            adata, network, condition_column="cond", contrast=("case", "ctrl")
         )
-        # Then the calibrated, the moderated and the plain test are reported
+        # Then the plain test is reported
         for name, p_col, q_col in bench.KINASE_TESTS:
             assert {"kinase", p_col, q_col} <= set(tables[name].columns), name
             assert tables[name][p_col].between(0, 1).all(), name

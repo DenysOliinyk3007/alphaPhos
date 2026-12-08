@@ -7,8 +7,7 @@ Given a per-site limma output (a `pd.DataFrame` from `ap.diff_exp` indexed by
 
 | Question | Submodule | Function |
 | --- | --- | --- |
-| Which **kinases** are (in)activated? (ranking) | [`ksea`](ksea.md) | [`kinase_activity`](ksea.md#kinase_activity) on a result table |
-| Which kinases differ, **with p-values that hold**? | [`ksea`](ksea.md) | [`kinase_activity`](ksea.md#the-relabelled-null) on the `AnnData` (`null="relabel"`, the default there) |
+| Which **kinases** are (in)activated? (ranking) | [`ksea`](ksea.md) | [`kinase_activity`](ksea.md#kinase_activity) |
 | Which **pathways** are enriched among the significant hits? | [`pathway`](pathway.md) | [`pathway_enrichment`](pathway.md) |
 | Which **pathways** move coherently (no threshold)? | [`pathway_gsea`](pathway_gsea.md) | [`pathway_gsea`](pathway_gsea.md) |
 
@@ -49,15 +48,14 @@ the patients of one disease group of a tissue cohort; 46-115 comparisons):
 
 | Function | sets at p < 0.05 (nominal 5 %) | comparisons with a set at FDR 5 % |
 | --- | --- | --- |
-| `kinase_activity(null="independent")` (ULM) | 17 % | 74 % |
-| `kinase_activity(null="relabel")` (ULM) | 4 % | 1 % |
+| `kinase_activity` (ULM) | 17 % | 74 % |
 | site-set `gsea` on kinase-substrate sets | 14-15 % | not measured (300 permutations cannot reach it) |
 | site-set `ora` on kinase-substrate sets | 5-7 % | 20-37 % |
 | `pathway_gsea` | 7 % | 67-70 % (gseapy's FDR q-value) |
 | Kinase Library `kinase_mea` | 34 % | 94-96 % |
 | Kinase Library Fisher enrichment (`kinase_enrichment_from_diffexp`) | 8-14 % | 33-61 % |
 
-The two kinase-activity rows are from 115 comparisons and are reproduced by
+The kinase-activity row is from 115 comparisons and is reproduced by
 `docs/benchmark/calibration_benchmark.py null-splits`; the others are from a one-off audit
 on 46 of them, with 200-300 permutations where the method permutes (its scripts are not in
 the repository). `ora` and the Fisher enrichment were given
@@ -67,7 +65,7 @@ positives that the differential test lets through.
 
 What follows from it:
 
-- Read the output of every function except `kinase_activity(null="relabel")` as a **ranking** of
+- Read the output of every function as a **ranking** of
   sets, and report it as such. The order is informative; "FDR < 0.05" is not evidence that
   a set differs.
 - A hit list defined by a threshold (`pathway_enrichment`, `ora`) is only as good as the
@@ -99,9 +97,8 @@ all other functions work on local files.
 ## Scientific basis (one line each)
 
 - **`ksea.kinase_activity`** computes the ULM / MLM linear models of Badia-i-Mompel et
-  al. 2022 (validated against `decoupler` 2.3.1) against OmniPath or the curated PTM
-  functional DB, with a null measured on relabelled residuals of your samples
-  (`null="relabel"`) or the independent-sites t reference (`null="independent"`).
+  al. 2022 (decoupler; the scores match decoupler 2.3.1) against OmniPath or the curated
+  PTM functional DB.
 - **`pathway.pathway_enrichment`** wraps
   [`gseapy.enrichr`](https://gseapy.readthedocs.io/en/latest/introduction.html) (Fang et
   al. 2023) against Enrichr gene-set libraries with client-side custom background.

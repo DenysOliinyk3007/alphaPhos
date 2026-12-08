@@ -8,6 +8,44 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 While in `0.x`, breaking API changes may appear in any MINOR bump (`0.1 → 0.2`).
 `1.0.0` will mark the first stable public API.
 
+## [0.25.4] - 2026-12-08
+
+The kinase test is decoupler's ULM / MLM again, and only that: the
+relabelled null is removed.
+
+### Upgrade notes -- changes that alter results or break existing code
+
+- **`kinase_activity` takes a result table only**, as before 0.25.3:
+  `kinase_activity(ap.diff_exp(adata, ...))`.  An `AnnData` raises a
+  `TypeError` that points to `ap.diff_exp`.  The arguments of the sample
+  route are gone: `null`, `condition_column`, `contrast`, `covariates`,
+  `block_column`, `block_model`, `unit_column`, `layer`, `advanced`,
+  `missing`, `min_obs_per_group`, `n_permutations`, `moderate`, `seed`.  The
+  first argument is called `diff_exp_result` again.
+- **`kinase_activity_calibrated` and the relabelled null
+  (`null="relabel"`) are removed**, together with
+  `alphaphos.enrichment.ksea.calibrated` and the columns `null_sd`,
+  `null_sd_moderated`, `score_calibrated`, `df`, `p_value_naive`,
+  `fdr_naive` and `n_null`.  A new null distribution is a method of its own
+  that would need its own publication; alphaPhos keeps the published,
+  widely used test and documents how far its p-values can be trusted.
+- The provenance no longer has a `null` key.
+- Unchanged from 0.25.3: the scores are computed by alphaPhos and match
+  decoupler 2.3.1; `stat_col` defaults to `"t_stat"`; results are sorted by
+  `p_value`; decoupler is not a dependency.
+
+### Changed
+
+- `docs/benchmark/calibration_benchmark.py`: `kinase-sim` and
+  `null-splits --network` measure the plain kinase test only (no
+  `--n-permutations`).  A 3 vs 3 design was added to the documented
+  simulation: 31 % of kinases at p < 0.05, a hit at FDR 5 % in every null
+  experiment.
+- `docs/modules/enrichment/ksea.md` describes the one test, how far its
+  p-values can be trusted, and a methods sentence to cite it.
+- `alphaphos.stats.linear_model_observed.residuals_observed`, added for the
+  relabelled null, stays as a general helper.
+
 ## [0.25.3] - 2026-12-08
 
 One function for kinase activity, on alphaPhos's own scoring engine.

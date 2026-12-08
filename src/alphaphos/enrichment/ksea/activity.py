@@ -1,34 +1,24 @@
-"""Kinase-activity inference: one function, two references for the score.
+"""Kinase-activity inference from a site-level result table.
 
 :func:`kinase_activity` scores a kinase by how consistently its substrate
-sites move in a contrast and tests the score against one of two null
-distributions, chosen with ``null=``:
+sites move in a contrast.  ULM (default) regresses the site statistic on
+substrate membership one kinase at a time; the score is the t-value of the
+slope.  MLM fits all kinases in one regression, so a site shared by two
+kinases is credited to each only for its own part.  Both are the linear
+models of Badia-i-Mompel et al. 2022 (decoupler); alphaPhos computes them
+(:mod:`alphaphos.enrichment.ksea._scores`); the scores match decoupler 2.3.1
+to 1e-12.  ULM is the linear-model form of the KSEA z-score (Wiredja
+et al. 2017).
 
-* ``null="relabel"`` (default when the samples are given) measures the null
-  spread of every kinase score on the data: the differential test is
-  repeated on relabelled model residuals, and the score is read against that
-  spread (see :mod:`alphaphos.enrichment.ksea.calibrated`).  Its p-values
-  hold when the substrates of a kinase are correlated, which they are.
-* ``null="independent"`` (the only choice for a result table) reads the score
-  against the t-distribution of a regression over independent sites.
-
-**The score.**  ULM (default) regresses the site statistic on substrate
-membership one kinase at a time; the score is the t-value of the slope.  MLM
-fits all kinases in one regression, so a site shared by two kinases is
-credited to each only for its own part.  Both are the linear models of
-Badia-i-Mompel et al. 2022 (decoupler), computed by alphaPhos
-(:mod:`alphaphos.enrichment.ksea._scores`); ULM is the linear-model form of
-the KSEA z-score (Wiredja et al. 2017).
-
-**How far to trust ``null="independent"``.**  It treats the sites as
-independent observations.  Substrates of one kinase are not: they rise and
+**How far to trust the p-values.**  The t-test of the score treats the sites
+as independent observations.  Substrates of one kinase are not: they rise and
 fall together between samples for reasons unrelated to the comparison (mean
 residual correlation 0.03-0.11 within the larger substrate sets of a patient
 tissue cohort), so the kinase score varies more than the model assumes.  On
 comparisons between randomly split patients of one disease group of that
-cohort -- where no kinase differs -- it gave p < 0.05 for 16 % of the
+cohort -- where no kinase differs -- it gave p < 0.05 for 16-17 % of the
 kinases and at least one kinase at FDR < 0.05 in three of four comparisons.
-Read its scores as a ranking.
+Read the scores as a ranking.
 """
 
 from __future__ import annotations
@@ -36,13 +26,12 @@ from __future__ import annotations
 import logging
 import warnings
 from pathlib import Path
-from typing import TYPE_CHECKING, Literal
+from typing import Literal
 
 import numpy as np
 import pandas as pd
 from scipy import stats
 
-from alphaphos.constants import LAYER_INTENSITY_LOG2
 from alphaphos.enrichment.db import site_id
 from alphaphos.enrichment.ksea._scores import (
     collapse_variants,
@@ -56,22 +45,14 @@ from alphaphos.enrichment.ksea.network import (
 )
 from alphaphos.enrichment.matching import parse_alphaphos_key
 
-if TYPE_CHECKING:
-    import anndata as ad
-
 logger = logging.getLogger(__name__)
 
 METHODS = ("ulm", "mlm")
-NULLS = ("relabel", "independent")
-# Arguments that describe the differential test or the relabelling: they need
-# the samples (an AnnData), not a result table.
-_SAMPLE_ONLY = ("condition_column", "contrast", "covariates", "block_column", "unit_column")
 
 
 def kinase_activity(
-    data: pd.DataFrame | ad.AnnData,
+    diff_exp_result: pd.DataFrame,
     *,
-    null: Literal["relabel", "independent"] | None = None,
     method: Literal["ulm", "mlm"] = "ulm",
     stat_col: str = "t_stat",
     network: str | pd.DataFrame = "omnipath",
@@ -79,37 +60,17 @@ def kinase_activity(
     organism: Literal["human", "mouse", "rat"] = "human",
     cache_path: str | Path | None = None,
     key_column: str | None = None,
-    condition_column: str | None = None,
-    contrast: tuple[str, str] | None = None,
-    covariates: list[str] | None = None,
-    block_column: str | None = None,
-    block_model: str = "fixed",
-    unit_column: str | None = None,
-    layer: str | None = LAYER_INTENSITY_LOG2,
-    advanced: dict | None = None,
-    missing: str = "observed",
-    min_obs_per_group: int = 2,
-    n_permutations: int = 100,
-    moderate: bool = False,
-    seed: int = 0,
     fdr_method: str | None = None,
 ) -> pd.DataFrame:
-    """Score kinase activity in a contrast and test it.
+    """Score kinase activity in one contrast of a site-level result table.
 
     Parameters
     ----------
-    data
-        Either the samples -- an AnnData (samples x sites, log2 intensities in
-        ``layer``), with ``condition_column`` and ``contrast`` -- or a result
-        table: one table of :func:`alphaphos.diff_exp`, or any table with a
-        signed per-site statistic (e.g. PCA loadings), indexed by
-        ``Protein|Gene|Site|Mult`` keys or ``Protein_AApos`` ids.
-    null
-        Reference distribution of the score.  ``"relabel"`` measures the null
-        spread of every kinase score on relabelled residuals of the samples;
-        ``"independent"`` assumes independent sites (too optimistic on real
-        data: read it as a ranking).  Default: ``"relabel"`` for an AnnData,
-        ``"independent"`` for a table (the only possible choice).
+    diff_exp_result
+        One table of :func:`alphaphos.diff_exp`, or any table with a signed
+        per-site statistic (e.g. PCA loadings), indexed by
+        ``Protein|Gene|Site|Mult`` keys or ``Protein_AApos`` ids.  Rows
+        without a statistic (sites that were not tested) are left out.
     method
         ``"ulm"`` (default): one regression per kinase.  ``"mlm"``: all
         kinases in one regression (kinases with identical substrate sets are
@@ -117,7 +78,7 @@ def kinase_activity(
     stat_col
         Site statistic regressed on substrate membership.  ``"t_stat"``
         (default) weighs a site by its precision; ``"log2fc"`` is the effect
-        size.  Any column of a table.
+        size; any signed column works.
     network
         ``"omnipath"`` (default; fetched on first use and cached -- only the
         organism is sent), ``"ptm_db"``, or a DataFrame with ``source`` and
@@ -127,50 +88,45 @@ def kinase_activity(
     organism, cache_path
         For the OmniPath fetch.
     key_column
-        Table only: the column with the site keys, if they are not the index.
-    condition_column, contrast, covariates, block_column, block_model, layer, advanced, missing, min_obs_per_group
-        AnnData only: the differential test, as in :func:`alphaphos.diff_exp`;
-        ``contrast`` is one ``(treatment, control)`` pair and only the samples
-        of these two levels are used.
-    unit_column, n_permutations, moderate, seed
-        ``null="relabel"`` only; see
-        :mod:`alphaphos.enrichment.ksea.calibrated`.  ``unit_column`` names
-        the independent units (patients, animals) whose labels move together
-        (default: ``block_column``); ``n_permutations`` relabelings (default
-        100); ``moderate=True`` shrinks the null variances towards their trend
-        against substrate-set size; ``seed`` chooses the relabelings.
+        The column with the site keys, if they are not the index.
     fdr_method
         Deprecated; Benjamini-Hochberg is always used.
 
     Returns
     -------
-    pandas.DataFrame, one row per kinase, sorted by ``p_value``:
+    pandas.DataFrame, one row per kinase, sorted by ``p_value``: ``kinase``,
+    ``score`` (the ULM / MLM t-value; positive = activated), ``p_value``
+    (two-sided, independent sites), ``fdr`` (Benjamini-Hochberg over the
+    kinases of the call), ``n_substrates`` (tested substrates), ``direction``
+    (``"up"`` / ``"down"``).
 
-    - ``kinase``, ``score`` (the ULM / MLM t-value; positive = activated),
-      ``p_value``, ``fdr`` (Benjamini-Hochberg over the kinases of the call),
-      ``n_substrates`` (tested substrates), ``direction`` (``"up"`` /
-      ``"down"``);
-    - with ``null="relabel"`` also ``null_sd``, ``null_sd_moderated``,
-      ``score_calibrated``, ``df``, ``p_value_naive``, ``fdr_naive`` and
-      ``n_null`` (see :mod:`alphaphos.enrichment.ksea.calibrated`).
-
-    ``.attrs["provenance"]`` records the method, the null, the network, the
-    numbers of sites and kinases, the groups of kinases MLM fitted as one
-    (``identical_substrate_sets``) and, for an AnnData, the test.
+    ``.attrs["provenance"]`` records the method, the statistic, the network,
+    the numbers of sites and kinases and the groups of kinases MLM fitted as
+    one (``identical_substrate_sets``).
 
     Raises
     ------
+    TypeError
+        For anything but a DataFrame (run :func:`alphaphos.diff_exp` first).
     ValueError
-        For arguments that do not fit the input (sample arguments with a
-        table, ``null="relabel"`` with a table), no overlap with the network,
-        or no kinase with ``min_substrates`` tested substrates.
+        For a missing or unsigned statistic, no overlap with the network, or
+        no kinase with ``min_substrates`` tested substrates.
     RuntimeError
         ``method="mlm"`` when a substrate set is a combination of others.
     """
+    if not isinstance(diff_exp_result, pd.DataFrame):
+        hint = (
+            " For samples, run ap.diff_exp(adata, condition_column=..., contrasts=(treatment, "
+            "control)) first and pass its table."
+            if hasattr(diff_exp_result, "obs") and hasattr(diff_exp_result, "var_names")
+            else ""
+        )
+        raise TypeError(
+            "kinase_activity takes a site-level result table (a pandas DataFrame); got "
+            f"{type(diff_exp_result).__name__}.{hint}"
+        )
     if method not in METHODS:
         raise ValueError(f"method must be 'ulm' or 'mlm', got {method!r}")
-    if null is not None and null not in NULLS:
-        raise ValueError(f"null must be 'relabel', 'independent' or None; got {null!r}")
     if fdr_method is not None:
         if fdr_method != "bh":
             raise ValueError(
@@ -187,78 +143,22 @@ def kinase_activity(
     if min_substrates < 1:
         raise ValueError(f"min_substrates must be an integer >= 1; got {min_substrates!r}")
 
-    if isinstance(data, pd.DataFrame):
-        given = [
-            name
-            for name, value in zip(
-                _SAMPLE_ONLY,
-                (condition_column, contrast, covariates, block_column, unit_column),
-                strict=True,
-            )
-            if value is not None
-        ]
-        if moderate:
-            given.append("moderate")
-        if given or null == "relabel":
-            reason = (
-                "null='relabel' measures the null spread on the samples"
-                if null == "relabel"
-                else f"{', '.join(given)} describe(s) the differential test"
-            )
-            raise ValueError(
-                f"kinase_activity got a result table, but {reason}: pass the AnnData with "
-                "condition_column= and contrast=, or leave these arguments out (a table "
-                "allows null='independent' only)."
-            )
-        net = _resolve_network(network, organism=organism, cache_path=cache_path)
-        result, provenance = _score_table(
-            data,
-            stat_col=stat_col,
-            key_column=key_column,
-            net=net,
-            method=method,
-            min_substrates=min_substrates,
-        )
-        provenance.update(_network_provenance(network, organism))
-        result.attrs["provenance"] = provenance
-        return result
-
-    if not (hasattr(data, "obs") and hasattr(data, "var_names")):
-        raise TypeError(
-            f"data must be an AnnData (the samples) or a pandas DataFrame (a result table); "
-            f"got {type(data).__name__}"
-        )
-    if key_column is not None:
-        raise ValueError("key_column applies to a result table; an AnnData uses its var_names.")
-    from alphaphos.enrichment.ksea.calibrated import kinase_activity_from_samples
-
-    return kinase_activity_from_samples(
-        data,
-        null=null or "relabel",
-        method=method,
+    net = _resolve_network(network, organism=organism, cache_path=cache_path)
+    result, provenance = _score_table(
+        diff_exp_result,
         stat_col=stat_col,
-        network=network,
+        key_column=key_column,
+        net=net,
+        method=method,
         min_substrates=min_substrates,
-        organism=organism,
-        cache_path=cache_path,
-        condition_column=condition_column,
-        contrast=contrast,
-        covariates=covariates,
-        block_column=block_column,
-        block_model=block_model,
-        unit_column=unit_column,
-        layer=layer,
-        advanced=advanced,
-        missing=missing,
-        min_obs_per_group=min_obs_per_group,
-        n_permutations=n_permutations,
-        moderate=moderate,
-        seed=seed,
     )
+    provenance.update(_network_provenance(network, organism))
+    result.attrs["provenance"] = provenance
+    return result
 
 
 # ---------------------------------------------------------------------------
-# A result table (null="independent")
+# Scoring one table
 # ---------------------------------------------------------------------------
 
 
@@ -271,7 +171,7 @@ def _score_table(
     method: str,
     min_substrates: int,
 ) -> tuple[pd.DataFrame, dict]:
-    """Score the kinases on one table and test them against independent sites."""
+    """Score the kinases on one table and test the scores (t-test, independent sites)."""
     if stat_col not in table.columns:
         if "F" in table.columns:
             raise ValueError(
@@ -324,7 +224,7 @@ def _score_table(
     result = score_kinases(
         values, membership, kinases, method=method, min_substrates=min_substrates
     )
-    table_out = independent_table(
+    table_out = _result_table(
         result.kinases, result.scores[0], result.df[0], result.n_substrates[0]
     )
     n_overlap = int(np.asarray((membership != 0).sum(axis=1)).ravel().astype(bool).sum())
@@ -340,7 +240,6 @@ def _score_table(
     )
     provenance = {
         "method": method,
-        "null": "independent",
         "engine": "alphaphos",
         "stat_col": stat_col,
         "min_substrates": int(min_substrates),
@@ -355,10 +254,10 @@ def _score_table(
     return table_out, provenance
 
 
-def independent_table(
+def _result_table(
     kinases: np.ndarray, score: np.ndarray, df: float, n_substrates: np.ndarray
 ) -> pd.DataFrame:
-    """Kinase table of the score read against independent sites."""
+    """Kinase table: two-sided t p-value of every score, BH over the kinases."""
     with np.errstate(invalid="ignore"):
         p_value = 2.0 * stats.t.sf(np.abs(score), df) if df > 0 else np.full(score.shape, np.nan)
     fdr = np.full(score.shape, np.nan)
@@ -384,7 +283,7 @@ def _network_provenance(network: str | pd.DataFrame, organism: str) -> dict:
 
 
 # ---------------------------------------------------------------------------
-# Internals shared with the calibrated null
+# Network and site ids
 # ---------------------------------------------------------------------------
 
 

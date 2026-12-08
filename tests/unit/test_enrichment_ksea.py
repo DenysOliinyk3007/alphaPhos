@@ -12,13 +12,14 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 import pytest
-from scipy import stats
+from scipy import sparse, stats
 
 from alphaphos.enrichment import (
     TEST_FIXTURE_PATH,
     kinase_activity,
     load_ptm_ks_network,
 )
+from alphaphos.enrichment.ksea._scores import collapse_variants, substrate_counts, ulm_scores
 from alphaphos.enrichment.ksea.network import validate_network
 
 REPO = Path(__file__).resolve().parents[2]
@@ -322,12 +323,11 @@ class TestKinaseActivitySynthetic:
         assert prov["method"] == "ulm"
         assert prov["network"] == "user_supplied"
         assert prov["n_kinases_tested"] == len(result)
-        assert prov["null"] == "independent"
         assert prov["engine"] == "alphaphos"
 
 
 # ---------------------------------------------------------------------------
-# kinase_activity — one function: the input decides what is possible
+# kinase_activity — arguments, MLM, agreement with decoupler
 # ---------------------------------------------------------------------------
 
 
@@ -347,31 +347,29 @@ def _overlapping_network(seed: int = 1, n_sites: int = 800, n_kinases: int = 25,
     return table, net
 
 
-class TestNullArgument:
-    def test_a_table_allows_the_independent_null_only(self):
+class TestArguments:
+    def test_samples_are_refused_with_a_pointer_to_diff_exp(self):
+        # Given an AnnData instead of a result table
+        ad = pytest.importorskip("anndata")
         table, net = _overlapping_network()
-        with pytest.raises(ValueError, match="null='relabel' measures the null spread"):
-            kinase_activity(table, stat_col="log2fc", network=net, null="relabel")
-        result = kinase_activity(table, stat_col="log2fc", network=net, null="independent")
-        assert result.attrs["provenance"]["null"] == "independent"
-
-    def test_sample_arguments_with_a_table_are_refused(self):
-        table, net = _overlapping_network()
-        with pytest.raises(ValueError, match="condition_column, contrast describe"):
-            kinase_activity(
-                table, stat_col="log2fc", network=net, condition_column="c", contrast=("a", "b")
-            )
-        with pytest.raises(ValueError, match="moderate describe"):
-            kinase_activity(table, stat_col="log2fc", network=net, moderate=True)
+        adata = ad.AnnData(np.zeros((2, len(table))))
+        # Then kinase_activity asks for the diff_exp table
+        with pytest.raises(TypeError, match=r"result table .* run ap.diff_exp"):
+            kinase_activity(adata, network=net)
 
     def test_bad_arguments(self):
         table, net = _overlapping_network()
-        with pytest.raises(ValueError, match="null must be"):
-            kinase_activity(table, stat_col="log2fc", network=net, null="permutation")
+        with pytest.raises(ValueError, match="method must be"):
+            kinase_activity(table, stat_col="log2fc", network=net, method="viper")
         with pytest.raises(ValueError, match="min_substrates must be an integer >= 1"):
             kinase_activity(table, stat_col="log2fc", network=net, min_substrates=0)
-        with pytest.raises(TypeError, match="AnnData .* or a pandas DataFrame"):
+        with pytest.raises(TypeError, match="pandas DataFrame"):
             kinase_activity(table.to_numpy(), network=net)
+
+    def test_the_relabelled_null_is_gone(self):
+        table, net = _overlapping_network()
+        with pytest.raises(TypeError, match="null"):
+            kinase_activity(table, stat_col="log2fc", network=net, null="relabel")
 
     def test_fdr_method_is_deprecated(self):
         table, net = _overlapping_network()
@@ -578,3 +576,65 @@ class TestEGFRealData:
         expected = {"MAPKAPK2", "EGFR", "MAPK1", "MAP2K1", "BRAF"}
         matched = top10 & expected
         assert len(matched) >= 3, f"MLM top-10 missed too many EGF-canonical kinases: {matched}"
+
+
+# ---------------------------------------------------------------------------
+# Building blocks of the score
+# ---------------------------------------------------------------------------
+
+
+class TestCollapseVariants:
+    def test_largest_magnitude_wins_and_keeps_its_sign(self):
+        values = np.array([[1.0, -3.0, 2.0, np.nan, 0.5], [np.nan, np.nan, -1.0, 4.0, 0.0]])
+        group = np.array([0, 0, 1, 1, -1])  # two site ids; the last key has none
+        out = collapse_variants(values, group, 3)
+        np.testing.assert_array_equal(out[:, 0], [-3.0, np.nan])
+        np.testing.assert_array_equal(out[:, 1], [2.0, 4.0])
+        assert np.isnan(out[:, 2]).all()  # a site id without any key
+
+    def test_zero_is_a_tested_value(self):
+        values = np.array([[0.0, np.nan], [np.nan, np.nan]])
+        out = collapse_variants(values, np.array([0, 0]), 1)
+        assert out[0, 0] == 0.0 and np.isnan(out[1, 0])
+
+    def test_matches_kinase_activity_on_multiplicity_variants(self):
+        # Given a site quantified as M1 and M2 with opposite, unequal statistics
+        rng = np.random.default_rng(0)
+        sites = [f"P{i:03d}_S{i + 1}" for i in range(40)]
+        keys = [f"P{i:03d}|G{i}|S{i + 1}|M1" for i in range(40)]
+        keys += [f"P{i:03d}|G{i}|S{i + 1}|M2" for i in range(10)]
+        table = pd.DataFrame({"t_stat": rng.normal(size=len(keys))}, index=keys)
+        net = pd.DataFrame({"source": "K", "target": sites[:15], "weight": 1.0})
+        result = kinase_activity(table, stat_col="t_stat", network=net)
+
+        group = np.r_[np.arange(40), np.arange(10)]
+        per_site = collapse_variants(table["t_stat"].to_numpy()[None, :], group, 40)
+        membership = sparse.csr_matrix((np.arange(40) < 15).astype(float)[:, None])
+        scores = ulm_scores(per_site, membership)
+        n_substrates = substrate_counts(per_site, membership)
+        assert scores[0, 0] == pytest.approx(float(result["score"].iloc[0]), rel=1e-12)
+        assert n_substrates[0, 0] == 15
+
+
+class TestUlmScores:
+    def test_is_the_t_value_of_the_slope(self):
+        rng = np.random.default_rng(1)
+        values = rng.normal(size=(3, 200))
+        values[1, rng.random(200) < 0.3] = np.nan
+        membership = np.zeros((200, 2))
+        membership[:25, 0] = 1.0
+        membership[40:90, 1] = rng.uniform(0.5, 2.0, size=50)  # weighted network
+        scores = ulm_scores(values, sparse.csr_matrix(membership))
+        n_substrates = substrate_counts(values, sparse.csr_matrix(membership))
+        for row in range(3):
+            tested = np.isfinite(values[row])
+            for kinase in range(2):
+                fit = stats.linregress(membership[tested, kinase], values[row, tested])
+                assert scores[row, kinase] == pytest.approx(fit.slope / fit.stderr, rel=1e-10)
+                assert n_substrates[row, kinase] == (membership[tested, kinase] != 0).sum()
+
+    def test_kinase_without_tested_substrate_has_no_score(self):
+        values = np.r_[np.full(10, np.nan), np.arange(30.0)][None, :]
+        membership = sparse.csr_matrix((np.arange(40) < 10).astype(float)[:, None])
+        scores = ulm_scores(values, membership)
+        assert np.isnan(scores[0, 0]) and substrate_counts(values, membership)[0, 0] == 0
