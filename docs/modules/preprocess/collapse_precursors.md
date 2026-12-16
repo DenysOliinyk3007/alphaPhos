@@ -88,6 +88,7 @@ ap.collapse_precursors(
 | --- | --- | --- | --- |
 | `search_engine` | `"SN"` | Which PSM schema to expect. | Only Spectronaut for v1. |
 | `quantification_level` | `None` | Which quant column to consume. `None` = engine default (`"MS2"` Spectronaut, `"MS1"` DIA-NN). | `"MS2"`, `"MS1"`, `"auto"`. Falls back per engine if unavailable. |
+| `quantification_normalization` | `None` | Raw or normalised Spectronaut quantity. `None` = the normalised column (`FG.MS2Quantity`), with one `UserWarning` per call when `FG.MS2RawQuantity` differs from it. | `"raw"`, `"normalized"`: only columns of that kind; raise when the report has none. Same rules as in [collapse_sites](collapse.md#raw-or-normalised-quantities). |
 | `aggregation_method` | `"sum"` | How to combine multiple PSM rows for the same (precursor, sample) into one intensity. | `"mean"`, `"median"`. `"sum"` is the conventional choice; the other two are useful when duplicate rows represent redundant measurements rather than distinct fragments. |
 | `noise_floor_filter` | `True` | Drop log2 values in `{0, 1}` (Spectronaut noise-floor convention: linear intensity 1 or 2 = "signal detected but at the very bottom of the dynamic range"). | `False` to keep them. |
 | `drop_all_nan` | `True` | Drop precursors with no observed values in any sample after log2 / noise-floor. | `False` to keep NaN rows. |
@@ -129,8 +130,9 @@ An `anndata.AnnData` with shape `(n_samples, n_precursors)`:
   (fraction of phospho-containing precursors in that sample's raw PSMs), plus
   any extras from `condition_df`.
 - `.uns["alphaphos"]` = `version`, resolved `pipeline_params`, `stats`
-  (`n_input_rows`, `n_precursors`, `n_samples`, `quantification_column_used`,
-  `quantification_level_used`).
+  (`n_input_rows`, `n_precursors`, `n_samples`, `quantification_level_requested`,
+  `quantification_column_used`, `quantification_level_used`, and the raw-versus-normalised
+  comparison keys of [collapse_sites](collapse.md#raw-or-normalised-quantities)).
 - `.uns["source_attrs"]` = `data.attrs` (PSM lineage from the reader).
 
 ## Downstream compatibility

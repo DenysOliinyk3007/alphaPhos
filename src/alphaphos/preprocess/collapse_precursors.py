@@ -57,6 +57,7 @@ from alphaphos.constants import (
     COL_PG_PROTEIN_GROUPS,
     COL_R_FILENAME,
 )
+from alphaphos.io.schemas import QUANT_NORMALIZATIONS
 from alphaphos.preprocess._collapse.output_format import assemble_anndata
 from alphaphos.preprocess._collapse.parsing import (
     extract_first_valid_position,
@@ -77,6 +78,10 @@ logger = logging.getLogger(__name__)
 DEFAULT_PRECURSOR_COLLAPSE_SETTINGS: dict[str, Any] = {
     "search_engine": "SN",
     "quantification_level": None,  # engine default: SN -> MS2, DIA-NN -> MS1
+    # None | "raw" | "normalized"; same meaning as in collapse_sites.  None
+    # prefers the normalised column (FG.MS2Quantity) and warns when the raw
+    # column (FG.MS2RawQuantity) differs from it.
+    "quantification_normalization": None,
     "aggregation_method": "sum",
     "noise_floor_filter": True,
     "drop_all_nan": True,
@@ -94,6 +99,7 @@ DEFAULT_PRECURSOR_COLLAPSE_SETTINGS: dict[str, Any] = {
 
 _ALLOWED_ENGINES = ("SN",)
 _ALLOWED_QUANT_LEVELS = (None, "MS2", "MS1", "auto")
+_ALLOWED_QUANT_NORMALIZATIONS = QUANT_NORMALIZATIONS
 _ALLOWED_AGG_METHODS = ("sum", "mean", "median")
 
 _CHARGE_TRAILING_RE = re.compile(r"\.(\d+)$")
@@ -131,6 +137,11 @@ def resolve_precursor_settings(advanced: dict[str, Any] | None) -> dict[str, Any
         raise ValueError(
             f"quantification_level must be one of {_ALLOWED_QUANT_LEVELS}; "
             f"got {out['quantification_level']!r}"
+        )
+    if out["quantification_normalization"] not in _ALLOWED_QUANT_NORMALIZATIONS:
+        raise ValueError(
+            f"quantification_normalization must be one of {_ALLOWED_QUANT_NORMALIZATIONS}; "
+            f"got {out['quantification_normalization']!r}"
         )
     if out["aggregation_method"] not in _ALLOWED_AGG_METHODS:
         raise ValueError(
@@ -229,11 +240,12 @@ def collapse_precursors(
     selectivity = compute_selectivity(data)
 
     # ---- Pick the quant column (shared with collapse_sites) --------------
-    data, chosen_col, level_used = select_quantification_column(
+    data, chosen_col, level_used, quant_stats = select_quantification_column(
         data,
         engine=settings["search_engine"],
         requested_level=settings["quantification_level"],
         logger=logger,
+        normalization=settings["quantification_normalization"],
     )
 
     # ---- Parse precursor identifiers -------------------------------------
@@ -386,8 +398,10 @@ def collapse_precursors(
         "n_input_rows": n_input_rows,
         "n_precursors": n_precursors,
         "n_samples": n_samples,
+        "quantification_level_requested": settings["quantification_level"],
         "quantification_column_used": chosen_col,
         "quantification_level_used": level_used,
+        **quant_stats,
         "n_dropped_classI": n_dropped_classI,
         "classI_cutoff": settings["classI_cutoff"],
     }

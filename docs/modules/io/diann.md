@@ -71,15 +71,20 @@ DataFrame is emitted:
 PTM bracket markers (methylation, acetylation, etc.) are stripped and ignored.
 
 **Quant columns**: DIA-NN's native quant columns (`Precursor.Quantity`,
-`Precursor.Normalised`, `Ms1.Translated`, `Ms1.Area`) are preserved in the returned
-DataFrame; collapse picks one based on `advanced["quantification_level"]`. Note:
-`Precursor.Quantity` is DIA-NN's fragment-derived (MS2) quant -- the one DIA-NN's own site
-tables and the Hogrebe convention use -- and `Ms1.Translated` / `Ms1.Area` are MS1-derived.
-alphaPhos **deliberately defaults to the MS1 quant on DIA-NN** (validated on the nanoPhos
-HeLa dilution series): with `quantification_level=None` (the default) collapse uses
-`Ms1.Translated` on DIA-NN and MS2 on Spectronaut (`DEFAULT_QUANT_LEVEL`). Pass
-`quantification_level="MS2"` for the conventional `Precursor.Quantity` (this is what the
-DIA-NN validation in benchmark §10 used); `"auto"` is equivalent for DIA-NN.
+`Precursor.Normalised`, `Ms1.Area`, `Ms1.Normalised`, and `Ms1.Translated` of DIA-NN 1.x)
+are preserved in the returned DataFrame; collapse picks one based on
+`advanced["quantification_level"]` and `advanced["quantification_normalization"]`.
+`Precursor.Quantity` / `Precursor.Normalised` are DIA-NN's fragment-derived (MS2) quant,
+raw / normalised -- `Precursor.Quantity` is the one DIA-NN's own site tables and the
+Hogrebe convention use. `Ms1.Area` / `Ms1.Normalised` are the MS1 peak area, raw /
+normalised. alphaPhos **deliberately defaults to the MS1 quant on DIA-NN** (validated on
+the nanoPhos HeLa dilution series) and to the normalised column on both engines: with the
+defaults, collapse uses `Ms1.Normalised` on DIA-NN (`Ms1.Area` in a report without it).
+Pass `quantification_level="MS2"` for `Precursor.Normalised`, and add
+`quantification_normalization="raw"` for `Precursor.Quantity`. `"auto"` gives
+`Precursor.Quantity` (this is what the DIA-NN validation in benchmark §10 used). Up to
+0.25 the default was the raw MS1 column (`Ms1.Translated`, else `Ms1.Area`); see the
+changelog of 0.26.0.
 
 ## Output
 
@@ -129,8 +134,8 @@ adata = ap.collapse_sites(psm, condition_df=conditions,
 
 - **Requires DIA-NN &ge; 1.9** for the `Protein.Sites` and `Site.Occupancy.Probabilities`
   columns. Older DIA-NN builds fail with a `ValueError`.
-- alphaPhos defaults to MS1 quant (`Ms1.Translated`) on DIA-NN by design; pass
-  `quantification_level="MS2"` for the conventional `Precursor.Quantity` (see "Quant
-  columns" above).
+- alphaPhos defaults to the normalised MS1 quant (`Ms1.Normalised`) on DIA-NN by
+  design; pass `quantification_level="MS2"` and `quantification_normalization="raw"` for
+  the conventional `Precursor.Quantity` (see "Quant columns" above).
 - If `Site.Occupancy.Probabilities` is absent (older DIA-NN), the reader logs a warning
   and continues without per-site localization strings.

@@ -69,6 +69,7 @@ from alphaphos.constants import (
     OBS_SAMPLE,
     SAMPLE_CHANNEL_SEP,
 )
+from alphaphos.io.schemas import QUANT_NORMALIZATIONS
 from alphaphos.preprocess._collapse.masking import (
     VALID_STRATEGIES,
     drop_all_nan_sites,
@@ -109,11 +110,20 @@ DEFAULT_COLLAPSE_SETTINGS: dict[str, Any] = {
     # UserWarning and falls back to ``EG.TotalQuantity (Settings)`` -- the
     # precursor-level total intensity that ships with the Normal report.
     # None -> the engine's default level (schemas.DEFAULT_QUANT_LEVEL):
-    # "MS2" for Spectronaut, "MS1" (Ms1.Translated) for DIA-NN -- alphaPhos's
-    # deliberate DIA-NN choice.  "MS2" on DIA-NN gives the conventional
-    # Precursor.Quantity.  See ``alphaphos.io.schemas`` for the fallback
+    # "MS2" for Spectronaut, "MS1" for DIA-NN -- alphaPhos's deliberate
+    # DIA-NN choice.  "MS2" on DIA-NN gives the fragment-derived
+    # Precursor.* quant.  See ``alphaphos.io.schemas`` for the fallback
     # chain per engine; pass ``"auto"`` explicitly to skip the warning.
     "quantification_level": None,
+    # None | "raw" | "normalized": which kind of quantity the search engine
+    # column holds (schemas.QUANT_COLUMN_KIND).  None prefers the normalised
+    # column (FG.MS2Quantity, Precursor.Normalised, Ms1.Normalised) and warns
+    # when the report also has a raw column whose values differ.  "raw" /
+    # "normalized" use only columns of that kind and raise when the report
+    # has none: no fallback to the other kind.  Raw values suit analyses of
+    # loading, recovery, plate position and batch; normalised values suit
+    # differential analyses.
+    "quantification_normalization": None,
     # Spectronaut over-export dedup: True | False | "auto".  Spectronaut writes
     # one row per candidate localization of an ambiguous precursor, each
     # carrying the full intensity, so the extras must be removed.  DIA-NN
@@ -145,6 +155,7 @@ DEFAULT_COLLAPSE_SETTINGS: dict[str, Any] = {
 
 _ALLOWED_ENGINES = ("SN", "Diann", "Fragpipe", "Peaks")
 _ALLOWED_QUANT_LEVELS = (None, "MS2", "MS1", "auto")
+_ALLOWED_QUANT_NORMALIZATIONS = QUANT_NORMALIZATIONS
 
 
 # ---------------------------------------------------------------------------
@@ -209,6 +220,11 @@ def resolve_settings(advanced: dict[str, Any] | None) -> dict[str, Any]:
         raise ValueError(
             f"quantification_level must be one of {_ALLOWED_QUANT_LEVELS}, "
             f"got {settings['quantification_level']!r}"
+        )
+    if settings["quantification_normalization"] not in _ALLOWED_QUANT_NORMALIZATIONS:
+        raise ValueError(
+            f"quantification_normalization must be one of {_ALLOWED_QUANT_NORMALIZATIONS}, "
+            f"got {settings['quantification_normalization']!r}"
         )
     top_n = settings["top_n_attribution"]
     if not (isinstance(top_n, bool) or top_n == "auto"):
@@ -437,15 +453,17 @@ def collapse_sites(
     selectivity = compute_selectivity(data)
 
     # -- Pre-stage A: pick the quant column (fallback chain per schemas.py; warn on fallback)
-    data, chosen_quant_col, quant_level_used = select_quantification_column(
+    data, chosen_quant_col, quant_level_used, quant_stats = select_quantification_column(
         data,
         engine=settings["search_engine"],
         requested_level=settings["quantification_level"],
         logger=logger,
+        normalization=settings["quantification_normalization"],
     )
     stats["quantification_level_requested"] = settings["quantification_level"]
     stats["quantification_column_used"] = chosen_quant_col
     stats["quantification_level_used"] = quant_level_used
+    stats.update(quant_stats)
 
     # -- Pre-stage B: top-N attribution dedup (Spectronaut over-export fix).
     # "auto" -> Spectronaut only; DIA-NN emits one peptidoform row per

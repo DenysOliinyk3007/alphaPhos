@@ -53,7 +53,8 @@ ap.collapse_sites(
 | Key | Default | What it does | Alternatives |
 | --- | --- | --- | --- |
 | `search_engine` | `"SN"` | Which PSM schema to expect. | `"Diann"`. Others raise `NotImplementedError`. |
-| `quantification_level` | `None` | Which quant column to consume. `None` = the engine's default (`DEFAULT_QUANT_LEVEL`): `"MS2"` for Spectronaut, `"MS1"` (`Ms1.Translated`) for DIA-NN -- alphaPhos's deliberate, dilution-series-validated choice. | `"MS2"` (conventional fragment quant on both engines; `Precursor.Quantity` on DIA-NN), `"MS1"`, `"auto"` (engine's canonical column). Falls back along `MS2 -> MS1 -> auto` with a warning if the requested level is absent. |
+| `quantification_level` | `None` | Which quant column to consume. `None` = the engine's default (`DEFAULT_QUANT_LEVEL`): `"MS2"` for Spectronaut, `"MS1"` (`Ms1.Normalised`) for DIA-NN -- alphaPhos's deliberate, dilution-series-validated choice. | `"MS2"` (conventional fragment quant on both engines; `Precursor.Normalised` on DIA-NN), `"MS1"`, `"auto"` (engine's canonical column). Falls back along `MS2 -> MS1 -> auto` with a warning if the requested level is absent. |
+| `quantification_normalization` | `None` | Raw or normalised search-engine quantity. `None` = the normalised column (`FG.MS2Quantity` / `FG.MS1Quantity`, `Precursor.Normalised`, `Ms1.Normalised`); when the report also has the raw column and the two differ, one `UserWarning` per call names the column used. | `"raw"` (`FG.MS2RawQuantity` / `FG.MS1RawQuantity`, `Precursor.Quantity`, `Ms1.Area`), `"normalized"`. These use only columns of that kind, also along the level fallback chain, and raise when the report has none. The Spectronaut `"auto"` columns have unknown kind, so `"auto"` with `"raw"` or `"normalized"` raises on Spectronaut. See *Raw or normalised quantities* below. |
 | `top_n_attribution` | `"auto"` | Spectronaut over-export dedup: Spectronaut writes one row per candidate localization of an ambiguous precursor, each with the full intensity; only the rows whose encoded positions are the top-*N* candidates are kept. `"auto"` applies it for `search_engine="SN"` only -- DIA-NN writes one peptidoform row per precursor-run, so there is nothing to dedup and the filter would only delete low-confidence peptidoforms (validated: it removed 796 real cells on the EGF HeLa DIA-NN report). | `True` / `False` to force. |
 | `cutoff` | `0.75` | Global-max loc-prob threshold. Sites whose max across runs is below this are dropped. | Any float in [0, 1]. Raise to be stricter. |
 | `classI_cutoff` | `0.75` | Per-run loc-prob threshold used by the condition strategy. | Any float in [0, 1]. Matches Spectronaut's native Class-I cutoff. |
@@ -66,6 +67,39 @@ ap.collapse_sites(
 | `drop_all_nan` | `True` | Drop sites with no observed values in any sample after masking. | `False` to keep all sites (produces NaN rows). |
 
 Use `ap.resolve_settings(advanced)` to preview the fully-resolved settings dict.
+
+### Raw or normalised quantities
+
+Spectronaut and DIA-NN write each quantity twice: raw, and after the cross-run
+normalisation of the search (when it was switched on).
+
+| Engine | Level | Normalised (default) | Raw |
+| --- | --- | --- | --- |
+| Spectronaut | MS2 | `FG.MS2Quantity` | `FG.MS2RawQuantity` |
+| Spectronaut | MS1 | `FG.MS1Quantity` | `FG.MS1RawQuantity` |
+| DIA-NN | MS2 | `Precursor.Normalised` | `Precursor.Quantity` |
+| DIA-NN | MS1 | `Ms1.Normalised` | `Ms1.Area` (DIA-NN 1.x: `Ms1.Translated`) |
+
+alphaPhos does not normalise in the collapse; `quantification_normalization` only selects
+the column. Use `"raw"` when you normalise later yourself, outside alphaPhos.
+
+Spectronaut writes `FG.MS2Quantity` also when normalisation was off; it is then equal to
+`FG.MS2RawQuantity`. Thus the column name does not tell if the values are normalised.
+When the report has both columns of the level used, collapse compares them on the rows
+where both values are above 1.0 (Spectronaut sets normalised values below 1.0 to 1.0)
+and records the result in `adata.uns["alphaphos"]["stats"]`:
+
+| Key | Meaning |
+| --- | --- |
+| `quantification_normalization_requested` | The setting (`None`, `"raw"`, `"normalized"`). |
+| `quantification_column_kind` | `"raw"`, `"normalized"` or `None` (unknown: the `"auto"` columns). |
+| `raw_normalized_columns` | The raw and the normalised column that were compared. |
+| `raw_normalized_differ` | `False` when the two columns are equal (normalisation off). `None` when the report has only one of them. |
+| `normalization_factor_min` / `_max` | Range over runs of the median ratio normalised / raw. |
+| `normalization_within_run_iqr_log2_max` | Largest interquartile range of log2(normalised / raw) in one run. Near 0 for one factor per run; larger for retention-time-dependent normalisation (Spectronaut local normalisation, DIA-NN). |
+| `normalization_floored_fraction` | Fraction of rows whose normalised value is 1.0 and whose raw value is not. |
+
+The setting itself is also in `uns["alphaphos"]["pipeline_params"]`.
 
 ### Localization strategies
 
@@ -127,6 +161,13 @@ adata = ap.collapse_sites(
         "localization_strategy": "global_max",
         "cutoff": 0.90,
     },
+)
+
+# Raw (non-normalised) search-engine quantities, e.g. to normalise later
+adata = ap.collapse_sites(
+    psm,
+    condition_df=conditions,
+    advanced={"quantification_normalization": "raw"},
 )
 
 # For DIA-NN input:

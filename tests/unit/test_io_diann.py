@@ -173,6 +173,7 @@ def _make_synthetic_diann_df() -> pd.DataFrame:
             "Precursor.Normalised": [1010.0, 490.0, 260.0, 790.0],
             "Ms1.Translated": [900.0, 450.0, 220.0, 720.0],
             "Ms1.Area": [910.0, 460.0, 230.0, 730.0],
+            "Ms1.Normalised": [920.0, 455.0, 240.0, 725.0],
             "Protein.Sites": [
                 "[P12345:S100]",
                 "[P54321:C50,S52]",
@@ -213,7 +214,13 @@ class TestDiannToPsm:
 
     def test_quant_columns_preserved(self):
         df_out, _ = _diann_to_psm(_make_synthetic_diann_df())
-        for c in ("Precursor.Quantity", "Precursor.Normalised", "Ms1.Translated", "Ms1.Area"):
+        for c in (
+            "Precursor.Quantity",
+            "Precursor.Normalised",
+            "Ms1.Translated",
+            "Ms1.Area",
+            "Ms1.Normalised",
+        ):
             assert c in df_out.columns, f"missing quant column {c!r}"
 
     def test_multi_gene_split_takes_first(self):
@@ -363,9 +370,10 @@ class TestCollapseSitesWithDiann:
         assert adata.n_obs == 2
         assert adata.n_vars >= 1
 
-    def test_default_level_is_ms1_on_diann_without_warning(self, tmp_path):
-        # alphaPhos deliberately prefers MS1 quant on DIA-NN (DEFAULT_QUANT_LEVEL):
-        # quantification_level=None -> Ms1.Translated, no fallback warning.
+    def test_default_level_is_ms1_normalised_on_diann(self, tmp_path):
+        # alphaPhos deliberately prefers MS1 quant on DIA-NN (DEFAULT_QUANT_LEVEL),
+        # and the normalised column on both engines:
+        # quantification_level=None -> Ms1.Normalised, no level-fallback warning.
         import warnings
 
         import alphaphos as ap
@@ -373,8 +381,8 @@ class TestCollapseSitesWithDiann:
         p = _write_synthetic_parquet(tmp_path)
         psm = ap.read_diann(p)
         cdf = pd.DataFrame({"sample": ["s1", "s2"], "condition": ["ctrl", "trt"]})
-        with warnings.catch_warnings():
-            warnings.simplefilter("error", UserWarning)
+        with warnings.catch_warnings(record=True) as record:
+            warnings.simplefilter("always")
             adata = ap.collapse_sites(
                 psm,
                 condition_df=cdf,
@@ -384,13 +392,17 @@ class TestCollapseSitesWithDiann:
                     "cutoff": 0.5,
                 },
             )
+        messages = [str(w.message) for w in record if issubclass(w.category, UserWarning)]
+        assert not any("unavailable" in m for m in messages)
+        # Ms1.Area differs from Ms1.Normalised in the fixture: one warning.
+        assert sum("their values differ" in m for m in messages) == 1
         stats = adata.uns["alphaphos"]["stats"]
         assert stats["quantification_level_requested"] is None
         assert stats["quantification_level_used"] == "MS1"
-        assert stats["quantification_column_used"] == "Ms1.Translated"
+        assert stats["quantification_column_used"] == "Ms1.Normalised"
 
-    def test_explicit_ms2_gives_precursor_quantity(self, tmp_path):
-        # "MS2" means MS2 on DIA-NN too: the conventional fragment-derived quant.
+    def test_explicit_ms2_gives_precursor_normalised(self, tmp_path):
+        # "MS2" means MS2 on DIA-NN too: the fragment-derived quant, normalised.
         import warnings
 
         import alphaphos as ap
@@ -408,11 +420,12 @@ class TestCollapseSitesWithDiann:
                     "localization_strategy": "per_run",
                     "cutoff": 0.5,
                     "quantification_level": "MS2",
+                    "quantification_normalization": "normalized",
                 },
             )
         stats = adata.uns["alphaphos"]["stats"]
         assert stats["quantification_level_used"] == "MS2"
-        assert stats["quantification_column_used"] == "Precursor.Quantity"
+        assert stats["quantification_column_used"] == "Precursor.Normalised"
 
 
 # ---------------------------------------------------------------------------
