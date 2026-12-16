@@ -38,6 +38,7 @@ from alphaphos.constants import (
     DIANN_LIB_PG_Q_VALUE,
     DIANN_MODIFIED_SEQUENCE,
     DIANN_MS1_AREA,
+    DIANN_MS1_NORMALISED,
     DIANN_MS1_TRANSLATED,
     DIANN_PG_MAXLFQ_QUALITY,
     DIANN_PG_Q_VALUE,
@@ -106,9 +107,10 @@ OPTIONAL_COLUMNS: dict[str, tuple[str, ...]] = {
         DIANN_LIB_PG_Q_VALUE,  # for the Lib.PG.Q.Value ≤ 0.01 filter (MBR)
         DIANN_QUANTITY_QUALITY,  # for the Quantity.Quality ≥ 0.5 filter
         DIANN_PG_MAXLFQ_QUALITY,  # for the PG.MaxLFQ.Quality ≥ 0.7 filter
-        DIANN_PRECURSOR_NORMALISED,  # secondary quant
-        DIANN_MS1_TRANSLATED,  # for quantification_level="MS1"
-        DIANN_MS1_AREA,  # secondary MS1 quant
+        DIANN_PRECURSOR_NORMALISED,  # normalised MS2 quant (default at MS2)
+        DIANN_MS1_NORMALISED,  # normalised MS1 quant (default at MS1, DIA-NN 2.x)
+        DIANN_MS1_AREA,  # raw MS1 quant
+        DIANN_MS1_TRANSLATED,  # raw MS1 quant of DIA-NN 1.x reports
     ),
 }
 
@@ -144,27 +146,83 @@ QUANT_COLUMN_CANDIDATES: dict[str, dict[str, tuple[str, ...]]] = {
             "EG.RawIntensityMS2",
         ),
     },
-    # Precursor.Quantity is DIA-NN's fragment-derived (MS2) quant -- the one
-    # DIA-NN's own site tables and the Hogrebe convention use; Ms1.Translated /
-    # Ms1.Area are MS1-derived.  Which one is the DEFAULT is engine-specific
-    # (see DEFAULT_QUANT_LEVEL): alphaPhos deliberately prefers MS1 on DIA-NN
-    # (validated on the nanoPhos HeLa dilution series).  Requesting "MS2"
-    # explicitly gives the conventional Precursor.Quantity on both engines.
+    # Precursor.Quantity / Precursor.Normalised are DIA-NN's fragment-derived
+    # (MS2) quant, raw / normalised; Ms1.Area / Ms1.Normalised are the MS1
+    # peak area, raw / normalised (DIA-NN main output reference).  Ms1.Translated
+    # is the raw MS1 column of DIA-NN 1.x reports; 2.x reports do not have it.
+    # Within MS1 and MS2 the normalised column comes first, so the default is
+    # the normalised quantity on both engines (see QUANT_COLUMN_KIND).  Which
+    # LEVEL is the default is engine-specific (DEFAULT_QUANT_LEVEL): alphaPhos
+    # prefers MS1 on DIA-NN (validated on the nanoPhos HeLa dilution series).
+    # "auto" keeps Precursor.Quantity first: it is the column DIA-NN's own
+    # site tables use, and the native-comparison benchmarks request it.
     "Diann": {
         "auto": (
             DIANN_PRECURSOR_QUANTITY,
             DIANN_PRECURSOR_NORMALISED,
         ),
         "MS1": (
-            DIANN_MS1_TRANSLATED,
+            DIANN_MS1_NORMALISED,
             DIANN_MS1_AREA,
+            DIANN_MS1_TRANSLATED,
         ),
         "MS2": (
-            DIANN_PRECURSOR_QUANTITY,
             DIANN_PRECURSOR_NORMALISED,
+            DIANN_PRECURSOR_QUANTITY,
         ),
     },
 }
+
+
+# ---------------------------------------------------------------------------
+# Raw or normalised: the kind of each quantification column.
+#
+# "normalized": the search engine's cross-run normalisation is applied (when
+# it was switched on in the search).  "raw": the same quantity without it.
+# A candidate that is not listed here has an unknown kind: the "auto"
+# columns of Spectronaut, and the EG.* columns, whose kind no report at hand
+# has confirmed.  ``quantification_normalization="raw"`` or ``"normalized"``
+# uses only columns of that kind; the default (None) prefers "normalized".
+#
+# Spectronaut writes FG.MS2Quantity even when normalisation was off; it then
+# equals FG.MS2RawQuantity.  The column name therefore does not tell whether
+# the values are normalised: compare_raw_normalized() does.
+# ---------------------------------------------------------------------------
+
+QUANT_NORMALIZATIONS: tuple[str | None, ...] = (None, "raw", "normalized")
+
+QUANT_COLUMN_KIND: dict[str, dict[str, str]] = {
+    "SN": {
+        "FG.MS2Quantity": "normalized",
+        "FG.MS2RawQuantity": "raw",
+        "FG.MS1Quantity": "normalized",
+        "FG.MS1RawQuantity": "raw",
+    },
+    "Diann": {
+        DIANN_PRECURSOR_NORMALISED: "normalized",
+        DIANN_PRECURSOR_QUANTITY: "raw",
+        DIANN_MS1_NORMALISED: "normalized",
+        DIANN_MS1_AREA: "raw",
+        DIANN_MS1_TRANSLATED: "raw",
+    },
+}
+
+
+def quant_column_kind(engine: str, column: str) -> str | None:
+    """``"raw"``, ``"normalized"`` or ``None`` (unknown) for a quantification column."""
+    return QUANT_COLUMN_KIND.get(engine, {}).get(column)
+
+
+def raw_normalized_pair(
+    available_columns: set[str], *, engine: str, level: str
+) -> tuple[str, str] | None:
+    """``(raw column, normalised column)`` of ``level`` when both are present, else None."""
+    present = [
+        c for c in QUANT_COLUMN_CANDIDATES.get(engine, {}).get(level, ()) if c in available_columns
+    ]
+    raw = next((c for c in present if quant_column_kind(engine, c) == "raw"), None)
+    normalized = next((c for c in present if quant_column_kind(engine, c) == "normalized"), None)
+    return (raw, normalized) if raw and normalized else None
 
 
 # ---------------------------------------------------------------------------
@@ -185,9 +243,10 @@ FALLBACK_CHAINS: dict[str, tuple[str, ...]] = {
 }
 
 # Level used when the caller leaves ``quantification_level=None``.  Spectronaut:
-# MS2 (fragment) quant, the convention.  DIA-NN: MS1 (``Ms1.Translated``) --
-# alphaPhos's deliberate choice, validated on the nanoPhos HeLa dilution
-# series; pass ``"MS2"`` for DIA-NN's conventional ``Precursor.Quantity``.
+# MS2 (fragment) quant, the convention.  DIA-NN: MS1 (``Ms1.Normalised``, or
+# ``Ms1.Area`` in a report without it) -- alphaPhos's deliberate choice,
+# validated on the nanoPhos HeLa dilution series; pass ``"MS2"`` for DIA-NN's
+# fragment-derived ``Precursor.Normalised`` / ``Precursor.Quantity``.
 DEFAULT_QUANT_LEVEL: dict[str, str] = {
     "SN": "MS2",
     "Diann": "MS1",
@@ -222,6 +281,7 @@ def resolve_quant_column(
     *,
     engine: str,
     requested_level: str,
+    normalization: str | None = None,
 ) -> tuple[str, str]:
     """Pick the best quant column, walking the fallback chain if needed.
 
@@ -234,6 +294,11 @@ def resolve_quant_column(
         Search engine id (e.g. ``"SN"``).
     requested_level : str
         Level the caller asked for. Must be a key of :data:`FALLBACK_CHAINS`.
+    normalization : {None, "raw", "normalized"}
+        ``None``: the first candidate present, which is the normalised column
+        where a level has one.  ``"raw"`` / ``"normalized"``: only candidates of
+        that kind (:data:`QUANT_COLUMN_KIND`), at every level of the chain.  A
+        column of the other kind or of unknown kind is never used.
 
     Returns
     -------
@@ -247,7 +312,9 @@ def resolve_quant_column(
         If ``engine`` isn't recognized, or ``requested_level`` isn't in
         :data:`FALLBACK_CHAINS`.
     ValueError
-        If no candidate column from any level in the chain is present.
+        If ``normalization`` is not one of :data:`QUANT_NORMALIZATIONS`, or if no
+        candidate column (of the requested kind) from any level in the chain is
+        present.
     """
     if engine not in QUANT_COLUMN_CANDIDATES:
         raise KeyError(f"Unknown engine {engine!r}. Available: {sorted(QUANT_COLUMN_CANDIDATES)}")
@@ -256,17 +323,34 @@ def resolve_quant_column(
             f"Unknown quantification_level {requested_level!r}. "
             f"Available: {sorted(FALLBACK_CHAINS)}"
         )
+    if normalization not in QUANT_NORMALIZATIONS:
+        raise ValueError(
+            f"quantification_normalization must be one of {QUANT_NORMALIZATIONS}, got {normalization!r}"
+        )
+
+    def candidates(level: str) -> list[str]:
+        cols = QUANT_COLUMN_CANDIDATES[engine][level]
+        if normalization is None:
+            return list(cols)
+        return [c for c in cols if quant_column_kind(engine, c) == normalization]
 
     chain = FALLBACK_CHAINS[requested_level]
     for level in chain:
-        for col in QUANT_COLUMN_CANDIDATES[engine][level]:
+        for col in candidates(level):
             if col in available_columns:
                 return col, level
 
     # Nothing in the chain was found -- collect the failure evidence.
-    tried_cols: list[str] = []
-    for level in chain:
-        tried_cols.extend(QUANT_COLUMN_CANDIDATES[engine][level])
+    tried_cols = [c for level in chain for c in candidates(level)]
+    if normalization is not None:
+        raise ValueError(
+            f"No {normalization} quantification column found for engine={engine!r}, "
+            f"requested_level={requested_level!r} (fallback chain: {list(chain)}). "
+            f"Tried columns: {tried_cols}. alphaPhos does not fall back to a column "
+            f"of the other kind. Set quantification_normalization=None to use the "
+            f"column that the report has. "
+            f"Available in data: {sorted(available_columns)[:20]}..."
+        )
     raise ValueError(
         f"No quantification column found for engine={engine!r}, "
         f"requested_level={requested_level!r} (fallback chain: {list(chain)}). "

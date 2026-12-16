@@ -76,6 +76,7 @@ DIANN_QUANTITY_QUALITY = "Quantity.Quality"
 DIANN_PG_MAXLFQ_QUALITY = "PG.MaxLFQ.Quality"
 DIANN_MS1_TRANSLATED = "Ms1.Translated"
 DIANN_MS1_AREA = "Ms1.Area"
+DIANN_MS1_NORMALISED = "Ms1.Normalised"
 
 # Phospho modification token in DIA-NN's Modified.Sequence
 UNIMOD_PHOSPHO = "(UniMod:21)"

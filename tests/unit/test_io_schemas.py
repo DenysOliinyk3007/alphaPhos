@@ -60,6 +60,31 @@ class TestSchemaShape:
         )
         assert (col, level) == ("Precursor.Quantity", "MS2")
 
+    def test_diann_prefers_normalised_within_level(self):
+        available = {"Precursor.Quantity", "Precursor.Normalised", "Ms1.Area", "Ms1.Normalised"}
+        for level, expected in (("MS2", "Precursor.Normalised"), ("MS1", "Ms1.Normalised")):
+            col, used = schemas.resolve_quant_column(
+                available_columns=available, engine="Diann", requested_level=level
+            )
+            assert (col, used) == (expected, level)
+
+    def test_every_kind_column_is_a_candidate(self):
+        # QUANT_COLUMN_KIND must not name a column that no level can select.
+        for engine, kinds in schemas.QUANT_COLUMN_KIND.items():
+            candidates = {
+                c for cols in schemas.QUANT_COLUMN_CANDIDATES[engine].values() for c in cols
+            }
+            assert set(kinds) <= candidates
+            assert set(kinds.values()) <= {"raw", "normalized"}
+
+    def test_every_level_with_a_normalised_column_lists_it_first(self):
+        # The default (normalization=None) relies on this order.
+        for engine, levels in schemas.QUANT_COLUMN_CANDIDATES.items():
+            for level, cols in levels.items():
+                kinds = [schemas.quant_column_kind(engine, c) for c in cols]
+                if "normalized" in kinds and level != "auto":
+                    assert kinds[0] == "normalized", (engine, level)
+
 
 class TestAllNeededColumns:
     def test_union_contains_required(self):
@@ -145,6 +170,46 @@ class TestResolveQuantColumn:
                 engine="Fragpipe",
                 requested_level="MS2",
             )
+
+    @pytest.mark.parametrize(
+        ("normalization", "expected"),
+        [(None, "FG.MS2Quantity"), ("normalized", "FG.MS2Quantity"), ("raw", "FG.MS2RawQuantity")],
+    )
+    def test_normalization_selects_the_kind(self, normalization, expected):
+        col, level = schemas.resolve_quant_column(
+            available_columns={"FG.MS2Quantity", "FG.MS2RawQuantity"},
+            engine="SN",
+            requested_level="MS2",
+            normalization=normalization,
+        )
+        assert (col, level) == (expected, "MS2")
+
+    def test_normalization_never_uses_the_other_kind(self):
+        with pytest.raises(ValueError, match="does not fall back to a column of the other kind"):
+            schemas.resolve_quant_column(
+                available_columns={"FG.MS2Quantity", "EG.TotalQuantity (Settings)"},
+                engine="SN",
+                requested_level="MS2",
+                normalization="raw",
+            )
+
+    def test_invalid_normalization_raises(self):
+        with pytest.raises(ValueError, match="quantification_normalization must be one of"):
+            schemas.resolve_quant_column(
+                available_columns={"FG.MS2Quantity"},
+                engine="SN",
+                requested_level="MS2",
+                normalization="normalised",
+            )
+
+    def test_raw_normalized_pair(self):
+        assert schemas.raw_normalized_pair(
+            {"FG.MS2Quantity", "FG.MS2RawQuantity"}, engine="SN", level="MS2"
+        ) == ("FG.MS2RawQuantity", "FG.MS2Quantity")
+        assert schemas.raw_normalized_pair({"FG.MS2Quantity"}, engine="SN", level="MS2") is None
+        assert (
+            schemas.raw_normalized_pair({"Ms1.Translated"}, engine="Fragpipe", level="MS1") is None
+        )
 
     def test_unknown_level_raises(self):
         with pytest.raises(KeyError, match="Unknown quantification_level"):

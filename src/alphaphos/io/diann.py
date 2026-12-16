@@ -24,8 +24,8 @@ Column mapping to Spectronaut canonical schema
     PG.Genes                          <-  Genes.split(';')[0]
     PG.ProteinGroups                  <-  Protein.Group
 
-Precursor.Quantity, Precursor.Normalised, Ms1.Translated, Ms1.Area are
-preserved as-is so ``collapse_sites``'s ``quantification_level`` selector
+Precursor.Quantity, Precursor.Normalised, Ms1.Normalised, Ms1.Area and
+Ms1.Translated (DIA-NN 1.x) are preserved as-is so ``collapse_sites``'s ``quantification_level`` selector
 can pick the appropriate one at collapse time via the fallback chain in
 :mod:`alphaphos.io.schemas`.
 

@@ -8,6 +8,57 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 While in `0.x`, breaking API changes may appear in any MINOR bump (`0.1 → 0.2`).
 `1.0.0` will mark the first stable public API.
 
+## [0.26.0] - 2026-12-16
+
+The collapse lets you choose between the raw and the normalised quantity
+columns of the search engine.
+
+### Upgrade notes -- changes that alter results
+
+- **DIA-NN: the default quantity is now the normalised column.**  With
+  `quantification_level=None` (MS1 on DIA-NN), `collapse_sites` uses
+  `Ms1.Normalised`; up to 0.25.5 it used the raw `Ms1.Translated` (DIA-NN
+  1.x) or `Ms1.Area` (DIA-NN 2.x).  `quantification_level="MS2"` now gives
+  `Precursor.Normalised`, not `Precursor.Quantity`.  To keep the old values,
+  pass `advanced={"quantification_normalization": "raw"}`.  On the nanoPhos
+  DIA-NN 2.x reports the per-run median of log2(normalised / raw) is -0.24 to
+  0.19.  `quantification_level="auto"` still gives `Precursor.Quantity`.
+- Spectronaut: no change.  The default was and stays `FG.MS2Quantity`, the
+  normalised column.
+
+### Added
+
+- `quantification_normalization` in `collapse_sites` and
+  `collapse_precursors` (`advanced=`): `None` (default), `"raw"` or
+  `"normalized"`.
+  - `None` uses the normalised column (`FG.MS2Quantity` / `FG.MS1Quantity`,
+    `Precursor.Normalised`, `Ms1.Normalised`).  When the report also has the
+    raw column and the two differ, one `UserWarning` per call names the column
+    used and the setting that changes it.
+  - `"raw"` uses `FG.MS2RawQuantity` / `FG.MS1RawQuantity`,
+    `Precursor.Quantity`, `Ms1.Area` (`Ms1.Translated` in DIA-NN 1.x
+    reports).  This gives the same matrix as the old workaround of dropping
+    `FG.MS2Quantity` before the collapse.
+  - `"raw"` and `"normalized"` use only columns of that kind, also along the
+    `MS2 -> MS1 -> auto` fallback chain, and raise when the report has none.
+    The Spectronaut `"auto"` columns and the `EG.*` quantity columns have
+    unknown kind: `"raw"` or `"normalized"` never selects them.
+- The collapse compares the raw and the normalised column of the level used
+  (rows with both values above 1.0) and records it in
+  `uns["alphaphos"]["stats"]`: `quantification_normalization_requested`,
+  `quantification_column_kind`, `raw_normalized_columns`,
+  `raw_normalized_differ`, `normalization_factor_min` / `_max` (per-run
+  median factor), `normalization_within_run_iqr_log2_max` (spread within a
+  run, from retention-time-dependent normalisation) and
+  `normalization_floored_fraction` (normalised values set to 1.0).  The
+  setting is also in `pipeline_params`.
+- `read_diann` keeps `Ms1.Normalised`.
+- `collapse_precursors` records `quantification_level_requested` in `stats`,
+  as `collapse_sites` does.
+- `alphaphos.io.schemas`: `QUANT_COLUMN_KIND`, `QUANT_NORMALIZATIONS`,
+  `quant_column_kind`, `raw_normalized_pair`; `resolve_quant_column` takes
+  `normalization=`.
+
 ## [0.25.5] - 2026-12-08
 
 The Kinase Library wrappers follow the authors' substrate rule, and the

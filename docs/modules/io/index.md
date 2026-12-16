@@ -66,9 +66,11 @@ bracket markers are stripped and ignored.
 
 Neither reader picks the quantification column -- collapse does. Every available quant
 column (`FG.MS2Quantity`, `FG.MS1Quantity`, `FG.Quantity (Settings)`, etc. for Spectronaut;
-`Precursor.Quantity`, `Ms1.Translated`, etc. for DIA-NN) is preserved in the PSM DataFrame,
+`Precursor.Quantity`, `Ms1.Normalised`, etc. for DIA-NN) is preserved in the PSM DataFrame,
 and `collapse_sites` picks one based on `advanced["quantification_level"]` with a fallback
-chain per engine. See the [collapse docs](../preprocess/collapse.md) for details.
+chain per engine. Both readers keep the raw and the normalised column (for example
+`FG.MS2RawQuantity` and `FG.MS2Quantity`); `advanced["quantification_normalization"]`
+selects the kind. See the [collapse docs](../preprocess/collapse.md) for details.
 
 ## `df.attrs` lineage
 
